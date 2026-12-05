@@ -187,7 +187,7 @@ This check is switched off until you tell the launcher where its releases live. 
 
 ```rust
 const LAUNCHER_VERSION: &str = "1.0.0";
-const LAUNCHER_REPO: &str = "https://github.com/<owner>/<repo>";   // empty = no check
+const LAUNCHER_REPO: &str = "https://github.com/impatient13/Iresus-Launcher";  
 ```
 
 Keep `version = "1.0.0"` in `Cargo.toml` equal to `LAUNCHER_VERSION`, and tag releases as `v1.0.0`, `v1.1.0`, … (semantic versioning). The launcher never replaces itself: it only opens the release page.
