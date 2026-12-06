@@ -1114,7 +1114,7 @@ fn draw_badge(painter: &egui::Painter, p: &Palette, right: f32, cy: f32, stable:
     );
 }
 
-const LAUNCHER_VERSION: &str = "1.0.0";
+const LAUNCHER_VERSION: &str = "1.1.0";
 const LAUNCHER_REPO: &str = "";
 const GAME_EXE_SHA256: &str = "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993";
 const WIN_W: f32 = 1280.0;
