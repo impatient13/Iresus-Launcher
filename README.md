@@ -448,4 +448,3 @@ It is put back at once. If not, restart the launcher.
 
 - No game files, code or assets are included in or downloaded by this launcher. The ports it can start are third-party projects that ask you for your own legally obtained copy of the game. Follow the law of your country and the terms of the game.
 - All trademarks belong to their owners.
-- Add the licence of your choice here (for example MIT or GPL-3.0). The third-party projects keep their own licences.
