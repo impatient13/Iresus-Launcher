@@ -119,47 +119,29 @@ struct PortEntry {
     name: String,
     vendors: &'static [Vendor],
     stable: bool,
+    cnf: bool,
 }
 
 impl PortEntry {
-    fn new(name: &str, vendors: &'static [Vendor], stable: bool) -> Self {
-        Self { name: name.to_string(), vendors, stable }
+    fn new(name: &str, vendors: &'static [Vendor], stable: bool, cnf: bool) -> Self {
+        Self { name: name.to_string(), vendors, stable, cnf }
     }
 }
+
+const CNF_REPO: &str = "https://github.com/gamingwithhomie/larp";
 
 fn default_ports() -> Vec<PortEntry> {
     use Vendor::{Amd, Nvidia};
     vec![
-        PortEntry::new("VIctory-NVIDIA", &[Nvidia], true),
-        PortEntry::new("AvatarManz", &[Amd], true),
-        PortEntry::new("DexNom", &[Amd], true),
-        PortEntry::new("BeloBug", &[Amd], true),
-        PortEntry::new("Kelvaroq", &[Nvidia], false),
-        PortEntry::new("Hyphennn", &[Nvidia], false),
-        PortEntry::new("Uilian", &[Nvidia], false),
-        PortEntry::new("VIctory", &[Amd], false),
-        PortEntry::new("XCL", &[Amd, Nvidia], false),
-        PortEntry::new("Iresus", &[Amd, Nvidia], false),
+        PortEntry::new("CNF/larp", &[Amd, Nvidia], true, true),
+        PortEntry::new("Iresus", &[Amd, Nvidia], false, false),
     ]
 }
 
 fn default_repos() -> Vec<String> {
     default_ports()
         .iter()
-        .map(|p| {
-            match p.name.as_str() {
-                "VIctory-NVIDIA" => "https://github.com/trustno1-coder/VIctory-NVIDIA",
-                "BeloBug" => "https://github.com/Belobug/VIctory-Belobug-AMD",
-                "DexNom" => "https://github.com/DexNom/VIctory",
-                "Kelvaroq" => "https://github.com/stellarr-studio/kelvaroq",
-                "Hyphennn" => "https://github.com/fxceless/victory-fork",
-                "Uilian" => "https://github.com/uiliannn/VItoriaBr",
-                "VIctory" => "https://github.com/Marvisak/VIctory",
-                "XCL" => "https://github.com/xcl-dev/xcl",
-                _ => "",
-            }
-            .to_string()
-        })
+        .map(|p| if p.cnf { CNF_REPO.to_string() } else { String::new() })
         .collect()
 }
 
@@ -307,9 +289,13 @@ struct Config {
     port_repos: Vec<String>,
     #[serde(default = "ports_rev_zero")]
     ports_rev: u32,
+    /// 0 = auto-detect, 1 = NVIDIA, 2 = AMD (which CNF/larp build to download)
+    cnf_vendor: u8,
+    /// 0 = auto (by VRAM), 1 = Series X, 2 = Series S
+    cnf_console: u8,
 }
 
-const PORTS_REV: u32 = 1;
+const PORTS_REV: u32 = 2;
 
 fn ports_rev_zero() -> u32 {
     0
@@ -331,6 +317,8 @@ impl Default for Config {
             show_mascot: false,
             port_repos: default_repos(),
             ports_rev: PORTS_REV,
+            cnf_vendor: 0,
+            cnf_console: 0,
         }
     }
 }
@@ -359,6 +347,23 @@ fn load_config() -> Config {
             cfg.port_dirs.insert(0, String::new());
         }
         cfg.selected_port += 1;
+        cfg.ports_rev = 1;
+    }
+    if cfg.ports_rev < 2 {
+        // Old list had 10 ports and Iresus was the last one (index 9).
+        // New list: 0 = CNF/larp, 1 = Iresus.
+        cfg.port_exes.resize(10, String::new());
+        cfg.port_dirs.resize(10, String::new());
+        let iresus_exe = cfg.port_exes[9].clone();
+        let iresus_dir = cfg.port_dirs[9].clone();
+        // CNF/larp starts from the game exe of the old selection if there was one.
+        let old_sel = cfg.selected_port.min(9);
+        // (not from Iresus: its exe is the port itself, not the game).
+        let cnf_exe = if old_sel == 9 { String::new() } else { cfg.port_exes[old_sel].clone() };
+        cfg.port_exes = vec![cnf_exe, iresus_exe];
+        cfg.port_dirs = vec![String::new(), iresus_dir];
+        cfg.port_repos = default_repos();
+        cfg.selected_port = if old_sel == 9 { 1 } else { 0 };
         cfg.ports_rev = PORTS_REV;
     }
     let n = default_ports().len();
@@ -372,6 +377,12 @@ fn load_config() -> Config {
         let defaults = default_repos();
         for i in cfg.port_repos.len()..n {
             cfg.port_repos.push(defaults.get(i).cloned().unwrap_or_default());
+        }
+    }
+    // CNF/larp is configured with the game FOLDER (port_dirs[0]); keep an old exe choice.
+    if cfg.port_dirs[0].trim().is_empty() && !cfg.port_exes[0].trim().is_empty() {
+        if let Some(parent) = Path::new(&cfg.port_exes[0]).parent() {
+            cfg.port_dirs[0] = parent.to_string_lossy().to_string();
         }
     }
     cfg.selected_port = cfg.selected_port.min(n.saturating_sub(1));
@@ -664,6 +675,217 @@ fn download_repo(url: &str, tx: &Sender<RepoMsg>) -> Result<PathBuf, String> {
     if let Some(sha) = remote_sha {
         let _ = std::fs::write(work.join(format!("{owner}-{repo}.sha")), sha);
     }
+    Ok(root)
+}
+
+// ───────────────────────── CNF/larp (GitHub releases) ─────────────────────────
+
+fn cnf_dir_name(v: Vendor) -> &'static str {
+    match v {
+        Vendor::Nvidia => "larp-nvidia",
+        Vendor::Amd => "larp-amd",
+    }
+}
+
+fn cnf_root(v: Vendor) -> PathBuf {
+    repos_dir().join(cnf_dir_name(v))
+}
+
+fn cnf_installed(v: Vendor) -> bool {
+    cnf_root(v).join("bin").join("larp.exe").is_file()
+}
+
+fn cnf_tag_path(v: Vendor) -> PathBuf {
+    repos_dir().join(format!("{}.tag", cnf_dir_name(v)))
+}
+
+fn read_cnf_tag(v: Vendor) -> Option<String> {
+    let t = std::fs::read_to_string(cnf_tag_path(v)).ok()?;
+    let t = t.trim().to_string();
+    if t.is_empty() { None } else { Some(t) }
+}
+
+fn gpu_is(name: &str, v: Vendor) -> bool {
+    let n = name.to_ascii_lowercase();
+    match v {
+        Vendor::Nvidia => ["nvidia", "geforce", "rtx", "gtx"].iter().any(|k| n.contains(k)),
+        Vendor::Amd => ["amd", "radeon"].iter().any(|k| n.contains(k)),
+    }
+}
+
+struct CnfAsset {
+    tag: String,
+    name: String,
+    url: String,
+    size: u64,
+    sha256: Option<String>,
+}
+
+/// Newest release that carries a Windows FULL zip for this GPU vendor.
+/// (NVIDIA lives in the "Stable" release, AMD in the "AMD Radeon [Test]" pre-release,
+/// so `/releases/latest` is not enough: the whole list is scanned, newest first.)
+fn find_cnf_asset(repo_url: &str, v: Vendor) -> Result<CnfAsset, String> {
+    let (o, r) = parse_github(repo_url).ok_or_else(|| "Not a GitHub link".to_string())?;
+    let body = http_agent(20)
+        .get(&format!("https://api.github.com/repos/{o}/{r}/releases?per_page=30"))
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("Cannot reach GitHub: {e}"))?
+        .into_string()
+        .map_err(|e| format!("Cannot read the GitHub answer: {e}"))?;
+    let list: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Bad answer from GitHub: {e}"))?;
+    let want = match v {
+        Vendor::Nvidia => "nvidia",
+        Vendor::Amd => "amd",
+    };
+    let arr = list.as_array().ok_or_else(|| "Bad answer from GitHub".to_string())?;
+    for rel in arr {
+        if rel["draft"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let tag = rel["tag_name"].as_str().unwrap_or("").to_string();
+        let Some(assets) = rel["assets"].as_array() else { continue };
+        for a in assets {
+            let name = a["name"].as_str().unwrap_or("");
+            let l = name.to_ascii_lowercase();
+            if l.ends_with(".zip")
+                && l.contains("windows")
+                && l.contains(want)
+                && l.contains("full")
+            {
+                let Some(url) = a["browser_download_url"].as_str() else { continue };
+                return Ok(CnfAsset {
+                    tag,
+                    name: name.to_string(),
+                    url: url.to_string(),
+                    size: a["size"].as_u64().unwrap_or(0),
+                    sha256: a["digest"]
+                        .as_str()
+                        .and_then(|d| d.strip_prefix("sha256:"))
+                        .map(|d| d.to_lowercase()),
+                });
+            }
+        }
+    }
+    Err(format!("No Windows {} FULL zip found in the releases of {o}/{r}", want.to_uppercase()))
+}
+
+fn fetch_cnf_latest(repo_url: &str, v: Vendor) -> Option<String> {
+    find_cnf_asset(repo_url, v).ok().map(|a| format!("{}|{}", a.tag, a.name))
+}
+
+fn find_larp_root(dir: &Path, depth: u32) -> Option<PathBuf> {
+    if dir.join("bin").join("larp.exe").is_file() {
+        return Some(dir.to_path_buf());
+    }
+    if depth == 0 {
+        return None;
+    }
+    for e in std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()) {
+        if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            if let Some(found) = find_larp_root(&e.path(), depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Like `copy_tree`, but never overwrites the user's own settings on an update.
+fn copy_tree_keep(src: &Path, dst: &Path) -> std::io::Result<()> {
+    const KEEP: [&str; 3] = ["options.ini", "controls.ini", "game-dir.txt"];
+    std::fs::create_dir_all(dst)?;
+    for e in std::fs::read_dir(src)? {
+        let e = e?;
+        let to = dst.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_tree_keep(&e.path(), &to)?;
+        } else {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if KEEP.contains(&name.as_str()) && to.exists() {
+                continue;
+            }
+            std::fs::copy(e.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
+fn download_cnf(url: &str, v: Vendor, tx: &Sender<RepoMsg>) -> Result<PathBuf, String> {
+    let _ = tx.send(RepoMsg::Progress("Looking for the latest release…".into()));
+    let asset = find_cnf_asset(url, v)?;
+
+    let work = repos_dir();
+    std::fs::create_dir_all(&work).map_err(|e| format!("Cannot create repos folder: {e}"))?;
+    let root = cnf_root(v);
+    let zip = work.join(format!("{}.zip", cnf_dir_name(v)));
+    let tmp = work.join(format!("{}.tmp", cnf_dir_name(v)));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let _ = tx.send(RepoMsg::Progress(format!("Downloading {}…", asset.tag)));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
+        .user_agent(concat!("IresusLauncher/", env!("CARGO_PKG_VERSION")))
+        .build();
+    let resp = agent
+        .get(&asset.url)
+        .call()
+        .map_err(|e| format!("Download failed: {e}"))?;
+    let total: u64 = resp
+        .header("Content-Length")
+        .and_then(|h| h.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(asset.size);
+    let mut reader = resp.into_reader();
+    let mut file = std::fs::File::create(&zip).map_err(|e| format!("Cannot write the zip: {e}"))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut got = 0u64;
+    let mut last = Instant::now();
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("Download failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n]).map_err(|e| format!("Cannot write the zip: {e}"))?;
+        got += n as u64;
+        if last.elapsed() > Duration::from_millis(250) {
+            last = Instant::now();
+            let msg = if total > 0 {
+                format!("Downloading {}… {} %", asset.tag, (got * 100 / total).min(100))
+            } else {
+                format!("Downloading {}… {:.1} MB", asset.tag, got as f64 / 1_048_576.0)
+            };
+            let _ = tx.send(RepoMsg::Progress(msg));
+        }
+    }
+    drop(file);
+
+    if let Some(expected) = &asset.sha256 {
+        let _ = tx.send(RepoMsg::Progress("Verifying the download…".into()));
+        let got_hash = sha256_file(&zip)?;
+        if !got_hash.eq_ignore_ascii_case(expected) {
+            let _ = std::fs::remove_file(&zip);
+            return Err("The downloaded zip does not match its SHA-256 (corrupted download)".into());
+        }
+    }
+
+    let _ = tx.send(RepoMsg::Progress("Unpacking…".into()));
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("Cannot unpack: {e}"))?;
+    let mut cmd = Command::new("tar");
+    cmd.arg("-xf").arg(&zip).arg("-C").arg(&tmp);
+    hide_window(&mut cmd);
+    let out = cmd.output().map_err(|e| format!("tar.exe not found: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("Unpacking failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let inner = find_larp_root(&tmp, 3)
+        .ok_or_else(|| "The archive has no bin\\larp.exe inside".to_string())?;
+    copy_tree_keep(&inner, &root).map_err(|e| format!("Cannot copy the files: {e}"))?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_file(&zip);
+    let _ = std::fs::write(cnf_tag_path(v), format!("{}|{}", asset.tag, asset.name));
     Ok(root)
 }
 
@@ -2805,6 +3027,7 @@ struct App {
     repo_msg: String,
     repo_launch_after: bool,
     check_rx: Option<Receiver<Option<String>>>,
+    cnf_check_rx: Option<Receiver<Option<String>>>,
     hash_rx: Option<Receiver<Result<String, String>>>,
     pending: Option<(PathBuf, PathBuf, PathBuf)>,
     update_prompt: Option<String>,
@@ -2886,6 +3109,7 @@ impl App {
             repo_msg: String::new(),
             repo_launch_after: false,
             check_rx: None,
+            cnf_check_rx: None,
             hash_rx: None,
             pending: None,
             update_prompt: None,
@@ -2949,7 +3173,27 @@ impl App {
             .unwrap_or("")
     }
 
+    /// CNF/larp: the game folder the user picked, if it holds game_scarlett_master.exe.
+    fn cnf_game_dir(&self) -> Option<PathBuf> {
+        let raw = self.cfg.port_dirs.get(self.cfg.selected_port)?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let dir = resolve_path(raw);
+        if dir.join("game_scarlett_master.exe").is_file() { Some(dir) } else { None }
+    }
+
     fn compute_exe_state(&self) -> ExeState {
+        if self.is_cnf_selected() {
+            let raw = self.cfg.port_dirs.get(self.cfg.selected_port).map(|s| s.as_str()).unwrap_or("");
+            return if raw.trim().is_empty() {
+                ExeState::Unset
+            } else if self.cnf_game_dir().is_some() {
+                ExeState::Ready
+            } else {
+                ExeState::Missing
+            };
+        }
         let raw = self.active_exe();
         if raw.trim().is_empty() {
             ExeState::Unset
@@ -2980,13 +3224,183 @@ impl App {
             .unwrap_or("")
     }
 
+    fn is_cnf_selected(&self) -> bool {
+        self.ports.get(self.cfg.selected_port).map_or(false, |e| e.cnf)
+    }
+
+    fn cnf_repo_url(&self) -> String {
+        let u = self.active_repo().trim();
+        if u.is_empty() { CNF_REPO.to_string() } else { u.to_string() }
+    }
+
+    /// GPU vendor whose CNF build is used: the manual choice, else the detected GPU
+    /// (a dedicated NVIDIA card wins over an AMD iGPU on laptops).
+    fn cnf_vendor(&self) -> Vendor {
+        match self.cfg.cnf_vendor {
+            1 => Vendor::Nvidia,
+            2 => Vendor::Amd,
+            _ => match &self.sys {
+                Some(info) => {
+                    if info.gpus.iter().any(|g| gpu_is(&g.name, Vendor::Nvidia)) {
+                        Vendor::Nvidia
+                    } else if info.gpus.iter().any(|g| gpu_is(&g.name, Vendor::Amd)) {
+                        Vendor::Amd
+                    } else {
+                        Vendor::Nvidia
+                    }
+                }
+                None => Vendor::Nvidia,
+            },
+        }
+    }
+
+    fn cnf_vram(&self, v: Vendor) -> Option<u64> {
+        self.sys
+            .as_ref()?
+            .gpus
+            .iter()
+            .filter(|g| gpu_is(&g.name, v))
+            .filter_map(|g| g.vram)
+            .max()
+    }
+
+    /// series-x.cmd (16 GB+ VRAM) or series-s.cmd (everything else).
+    fn cnf_script_name(&self, v: Vendor) -> &'static str {
+        match self.cfg.cnf_console {
+            1 => "series-x.cmd",
+            2 => "series-s.cmd",
+            _ => {
+                if self.cnf_vram(v).map_or(false, |b| b >= 15 * 1_073_741_824) {
+                    "series-x.cmd"
+                } else {
+                    "series-s.cmd"
+                }
+            }
+        }
+    }
+
+    fn launch_cnf(&mut self, ctx: &egui::Context) {
+        if self.cnf_game_dir().is_none() {
+            self.status = "Select your game folder".into();
+            self.status_ok = false;
+            self.show_settings = true;
+            return;
+        }
+        let v = self.cnf_vendor();
+        if !cnf_installed(v) {
+            self.start_repo_download(ctx, true);
+            return;
+        }
+        let url = self.cnf_repo_url();
+        let (tx, rx) = channel();
+        let c = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(fetch_cnf_latest(&url, v));
+            c.request_repaint();
+        });
+        self.cnf_check_rx = Some(rx);
+        self.status = "Checking for updates…".into();
+        self.status_ok = true;
+    }
+
+    fn spawn_cnf(&mut self, ctx: &egui::Context) {
+        let v = self.cnf_vendor();
+        let root = cnf_root(v);
+        let Some(game_dir) = self.cnf_game_dir() else {
+            self.status = "Select your game folder".into();
+            self.status_ok = false;
+            self.show_settings = true;
+            return;
+        };
+        let script = root.join(self.cnf_script_name(v));
+        if !script.is_file() {
+            self.status = "CNF files missing, press Update in settings".into();
+            self.status_ok = false;
+            self.show_settings = true;
+            return;
+        }
+        // Same thing configure.cmd does: tell larp where the game is.
+        if let Err(e) = std::fs::write(root.join("game-dir.txt"), game_dir.to_string_lossy().as_bytes()) {
+            self.status = "Cannot write game-dir.txt".into();
+            self.status_ok = false;
+            self.error_dialog = Some(("Cannot write game-dir.txt".to_string(), e.to_string()));
+            return;
+        }
+        save_config(&self.cfg);
+
+        let mut cmd = Command::new(&script);
+        cmd.current_dir(&root);
+        cmd.env(
+            "LARP_DISPLAY_MODE",
+            match self.cfg.mode {
+                Mode::Fullscreen => "fullscreen",
+                Mode::Borderless => "borderless",
+                Mode::Windowed => "windowed",
+            },
+        );
+        // larp only accepts these output sizes cleanly (see its docs/troubleshooting).
+        if [(2560, 1440), (1920, 1080), (1664, 936), (1280, 720)]
+            .contains(&(self.cfg.width, self.cfg.height))
+        {
+            cmd.env("LARP_RESOLUTION", format!("{}x{}", self.cfg.width, self.cfg.height));
+        }
+        hide_window(&mut cmd);
+        match cmd.spawn() {
+            Ok(child) => {
+                self.child = Some(child);
+                self.status = "Game running".into();
+                self.status_ok = true;
+                if self.cfg.close_on_launch {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Err(e) => {
+                self.status = "Could not start".into();
+                self.status_ok = false;
+                self.error_dialog = Some(("Could not start CNF/larp".to_string(), e.to_string()));
+            }
+        }
+    }
+
+    /// NVIDIA only, once: raises the driver's shader heap (needs admin, so Windows asks).
+    fn run_nv_profile(&mut self) {
+        let exe = cnf_root(Vendor::Nvidia).join("bin").join("larp.exe");
+        if !exe.is_file() {
+            self.status = "Download the NVIDIA build first".into();
+            self.status_ok = false;
+            return;
+        }
+        let big = self.cnf_vram(Vendor::Nvidia).map_or(false, |b| b >= 11 * 1_073_741_824);
+        let mb = if big { 2048 } else { 1024 };
+        let ps = format!(
+            "Start-Process -FilePath '{}' -ArgumentList 'nv-profile','--mb','{}' -Verb RunAs",
+            exe.display().to_string().replace('\'', "''"),
+            mb
+        );
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", &ps]);
+        hide_window(&mut cmd);
+        match cmd.spawn() {
+            Ok(_) => {
+                self.status = format!("Accept the admin prompt (shader heap {mb} MB)");
+                self.status_ok = true;
+            }
+            Err(_) => {
+                self.status = "Could not run nv-profile".into();
+                self.status_ok = false;
+            }
+        }
+    }
+
     fn start_repo_download(&mut self, ctx: &egui::Context, then_launch: bool) {
         if self.repo_rx.is_some() {
             self.status = "Downloading…".into();
             self.status_ok = true;
             return;
         }
-        let url = self.active_repo().trim().to_string();
+        let cnf = self.is_cnf_selected();
+        let vendor = self.cnf_vendor();
+        let url = if cnf { self.cnf_repo_url() } else { self.active_repo().trim().to_string() };
         if parse_github(&url).is_none() {
             self.repo_msg = "Not a GitHub link (https://github.com/owner/repo)".into();
             self.status = "Bad GitHub link".into();
@@ -2997,7 +3411,7 @@ impl App {
         let (tx, rx) = channel();
         let c = ctx.clone();
         thread::spawn(move || {
-            let r = download_repo(&url, &tx);
+            let r = if cnf { download_cnf(&url, vendor, &tx) } else { download_repo(&url, &tx) };
             let _ = tx.send(RepoMsg::Done(r));
             c.request_repaint();
         });
@@ -3023,7 +3437,14 @@ impl App {
         let launch_after = std::mem::take(&mut self.repo_launch_after);
         match result {
             Ok(root) => {
-                if repo_script(&root).is_some() {
+                if self.is_cnf_selected() && root.join("bin").join("larp.exe").is_file() {
+                    self.repo_msg = "Downloaded".into();
+                    self.status = "CNF/larp ready".into();
+                    self.status_ok = true;
+                    if launch_after {
+                        self.spawn_cnf(ctx);
+                    }
+                } else if repo_script(&root).is_some() {
                     self.repo_msg = "Downloaded".into();
                     self.status = "Repository ready".into();
                     self.status_ok = true;
@@ -3092,6 +3513,10 @@ impl App {
     }
 
     fn continue_launch(&mut self, ctx: &egui::Context) {
+        if self.is_cnf_selected() {
+            self.spawn_cnf(ctx);
+            return;
+        }
         if let Some((script, root, exe)) = self.pending.take() {
             self.begin_verify(ctx, script, root, exe);
         }
@@ -3123,6 +3548,25 @@ impl App {
     }
 
     fn poll_launch(&mut self, ctx: &egui::Context) {
+        let mut cnf_latest = None;
+        if let Some(rx) = &self.cnf_check_rx {
+            if let Ok(r) = rx.try_recv() {
+                cnf_latest = Some(r);
+            }
+        }
+        if let Some(latest) = cnf_latest {
+            self.cnf_check_rx = None;
+            let installed = read_cnf_tag(self.cnf_vendor());
+            match (latest, installed) {
+                (Some(l), Some(i)) if l != i => {
+                    self.update_prompt = Some(l);
+                    self.status = "New version available".into();
+                    self.status_ok = true;
+                }
+                _ => self.spawn_cnf(ctx),
+            }
+        }
+
         let mut remote = None;
         let mut got = false;
         if let Some(rx) = &self.check_rx {
@@ -3312,9 +3756,18 @@ impl App {
     }
 
     fn launch(&mut self, ctx: &egui::Context) {
-        if self.check_rx.is_some() || self.hash_rx.is_some() || self.update_prompt.is_some() {
+        if self.check_rx.is_some()
+            || self.cnf_check_rx.is_some()
+            || self.hash_rx.is_some()
+            || self.update_prompt.is_some()
+            || self.repo_rx.is_some()
+        {
             self.status = "Please wait…".into();
             self.status_ok = true;
+            return;
+        }
+        if self.is_cnf_selected() {
+            self.launch_cnf(ctx);
             return;
         }
         let repo = self.active_repo().trim().to_string();
@@ -3839,6 +4292,18 @@ impl App {
         let mut open = self.show_settings;
         let mut want_dl = false;
         let mut want_ver = false;
+        let mut want_nv = false;
+        let sel_is_cnf = self.is_cnf_selected();
+        let cnf_v = self.cnf_vendor();
+        let cnf_gpu_note = match &self.sys {
+            None => "Detecting your GPU…".to_string(),
+            Some(info) => info
+                .gpus
+                .iter()
+                .map(|g| g.name.clone())
+                .collect::<Vec<_>>()
+                .join(" + "),
+        };
         egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
@@ -3864,7 +4329,32 @@ impl App {
                                 "Select the executable for this port"
                             };
                             let hint_dir = "Select the game directory for this port";
-                            if path_row(ui, p, full_w, &mut self.cfg.port_exes[sel], hint_exe) {
+                            if sel_is_cnf {
+                                small_label(ui, p, "Game folder (the one with game_scarlett_master.exe, the .rpf files and data)");
+                                if path_row(
+                                    ui,
+                                    p,
+                                    full_w,
+                                    &mut self.cfg.port_dirs[sel],
+                                    "Select your unpacked game folder",
+                                ) {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .set_directory(base_dir())
+                                        .pick_folder()
+                                    {
+                                        self.cfg.port_dirs[sel] = make_relative(path);
+                                    }
+                                }
+                                let raw = self.cfg.port_dirs[sel].trim();
+                                if !raw.is_empty()
+                                    && !resolve_path(raw).join("game_scarlett_master.exe").is_file()
+                                {
+                                    ui.label(
+                                        RichText::new("game_scarlett_master.exe not found in this folder")
+                                            .color(Color32::from_rgb(255, 120, 110)),
+                                    );
+                                }
+                            } else if path_row(ui, p, full_w, &mut self.cfg.port_exes[sel], hint_exe) {
                                 if let Some(path) = rfd::FileDialog::new()
                                     .add_filter("Executable", &["exe"])
                                     .set_directory(base_dir())
@@ -3873,7 +4363,9 @@ impl App {
                                     self.cfg.port_exes[sel] = make_relative(path);
                                 }
                             }
-                            if path_row(ui, p, full_w, &mut self.cfg.port_dirs[sel], hint_dir) {
+                            if !sel_is_cnf
+                                && path_row(ui, p, full_w, &mut self.cfg.port_dirs[sel], hint_dir)
+                            {
                                 if let Some(path) = rfd::FileDialog::new()
                                     .set_directory(base_dir())
                                     .pick_folder()
@@ -3890,7 +4382,11 @@ impl App {
                             );
                             let busy = self.repo_rx.is_some();
                             let valid = parse_github(&self.cfg.port_repos[sel]).is_some();
-                            let installed = repo_root(&self.cfg.port_repos[sel]).map_or(false, |r| r.is_dir());
+                            let installed = if sel_is_cnf {
+                                cnf_installed(cnf_v)
+                            } else {
+                                repo_root(&self.cfg.port_repos[sel]).map_or(false, |r| r.is_dir())
+                            };
                             ui.horizontal(|ui| {
                                 let label = if installed { "Update" } else { "Download" };
                                 if ui.add_enabled(!busy && valid, egui::Button::new(label)).clicked() {
@@ -3904,6 +4400,47 @@ impl App {
                                 ui.label(RichText::new(msg).color(p.muted));
                             });
                         });
+
+                        if sel_is_cnf {
+                            card(ui, p, "CNF/larp · build", |ui| {
+                                let w = ui.available_width();
+                                small_label(ui, p, "GPU build to download");
+                                if let Some(i) = segmented(
+                                    ui, p, "cnf_vendor",
+                                    &["Auto", "NVIDIA", "AMD"],
+                                    self.cfg.cnf_vendor as usize, w, 30.0,
+                                ) {
+                                    self.cfg.cnf_vendor = i as u8;
+                                }
+                                let using = if cnf_v == Vendor::Nvidia { "NVIDIA" } else { "AMD" };
+                                small_label(ui, p, &format!("Using the {using} build · {cnf_gpu_note}"));
+                                small_label(ui, p, "Profile (VRAM)");
+                                if let Some(i) = segmented(
+                                    ui, p, "cnf_console",
+                                    &["Auto", "Series X (16 GB+)", "Series S (8-12 GB)"],
+                                    self.cfg.cnf_console as usize, w, 30.0,
+                                ) {
+                                    self.cfg.cnf_console = i as u8;
+                                }
+                                if cnf_v == Vendor::Nvidia {
+                                    ui.add_space(2.0);
+                                    small_label(
+                                        ui,
+                                        p,
+                                        "NVIDIA, once: raises the driver shader heap (avoids exit -2005270523).",
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            cnf_installed(Vendor::Nvidia),
+                                            egui::Button::new("Apply NVIDIA shader heap fix (admin)"),
+                                        )
+                                        .clicked()
+                                    {
+                                        want_nv = true;
+                                    }
+                                }
+                            });
+                        }
 
                         card(ui, p, "Display", |ui| {
                             small_label(ui, p, "Mode");
@@ -3987,6 +4524,9 @@ impl App {
         self.show_settings = open;
         if want_dl {
             self.start_repo_download(ctx, false);
+        }
+        if want_nv {
+            self.run_nv_profile();
         }
         if want_ver {
             self.start_version_check(ctx, true);
