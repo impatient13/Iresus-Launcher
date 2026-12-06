@@ -4,7 +4,7 @@
 It keeps every port in one list, downloads ports from GitHub for you (for **CNF/larp**: the right build for your AMD or NVIDIA GPU), asks you before updating anything, and starts the game.
 It is written in Rust with [eframe / egui](https://github.com/emilk/egui) and ships as a single Windows executable.
 
-> **Version 1.0.0**
+> **Version 1.1.0**
 >
 > **This project contains no game files, no game code and no game assets.** You need your own legally obtained copy of the game. Iresus Launcher is not affiliated with, endorsed by or sponsored by the game's developer or publisher, by AMD, by NVIDIA, or by any of the port authors.
 
