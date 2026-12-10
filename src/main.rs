@@ -6,11 +6,12 @@ use eframe::egui::{
     Rounding, Shape, Stroke, TextureHandle, TextureOptions, UiBuilder,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -101,6 +102,36 @@ enum Mode {
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
+enum Lang {
+    #[default]
+    En,
+    Fr,
+    Ru,
+}
+
+static LANG: AtomicU8 = AtomicU8::new(0);
+
+fn set_lang(l: Lang) {
+    LANG.store(
+        match l {
+            Lang::En => 0,
+            Lang::Fr => 1,
+            Lang::Ru => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// English / French / Russian text, picked by the language chosen in the settings.
+fn tr(en: &'static str, fr: &'static str, ru: &'static str) -> &'static str {
+    match LANG.load(Ordering::Relaxed) {
+        1 => fr,
+        2 => ru,
+        _ => en,
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
 enum ThemeChoice {
     #[default]
     System,
@@ -114,34 +145,73 @@ enum Vendor {
     Nvidia,
 }
 
+/// A port that is a `larp` build: downloaded from GitHub releases, started with series-x/s.cmd.
+#[derive(Clone, Copy)]
+struct LarpInfo {
+    /// Folder prefix under repos\ (`<slug>-nvidia` / `<slug>-amd`).
+    slug: &'static str,
+    /// `Some(v)`: the port only exists for one GPU vendor.
+    fixed: Option<Vendor>,
+}
+
 #[derive(Clone)]
 struct PortEntry {
     name: String,
     vendors: &'static [Vendor],
     stable: bool,
-    cnf: bool,
+    larp: Option<LarpInfo>,
+    /// Ray tracing (experimental) is available in this port: shows the "RT" tag.
+    rt: bool,
+    /// VIctory Bogdy style port: a release zip with `victory-amd.exe` and PowerShell 7 scripts.
+    victory: bool,
 }
 
 impl PortEntry {
-    fn new(name: &str, vendors: &'static [Vendor], stable: bool, cnf: bool) -> Self {
-        Self { name: name.to_string(), vendors, stable, cnf }
+    fn new(name: &str, vendors: &'static [Vendor], stable: bool, larp: Option<LarpInfo>) -> Self {
+        Self { name: name.to_string(), vendors, stable, larp, rt: false, victory: false }
+    }
+
+    fn with_rt(mut self) -> Self {
+        self.rt = true;
+        self
+    }
+
+    fn as_victory(mut self) -> Self {
+        self.victory = true;
+        self
     }
 }
 
 const CNF_REPO: &str = "https://github.com/gamingwithhomie/larp";
+const LARP_AMD_REPO: &str = "https://github.com/iceboerg00/larp-amd";
+const VICTORY_REPO: &str = "https://github.com/ByBogdy/victory-bogdy";
+const VICTORY_NAME: &str = "Victory Bogdy";
+const VICTORY_SLUG: &str = "victory-bogdy";
 
 fn default_ports() -> Vec<PortEntry> {
     use Vendor::{Amd, Nvidia};
     vec![
-        PortEntry::new("CNF/larp", &[Amd, Nvidia], true, true),
-        PortEntry::new("Iresus", &[Amd, Nvidia], false, false),
+        PortEntry::new("CNF/larp", &[Amd, Nvidia], true, Some(LarpInfo { slug: "larp", fixed: None })),
+        PortEntry::new(
+            "larp-amd",
+            &[Amd, Nvidia],
+            true,
+            Some(LarpInfo { slug: "iceboerg", fixed: None }),
+        ),
+        PortEntry::new(VICTORY_NAME, &[Amd], true, None).with_rt().as_victory(),
+        PortEntry::new("Iresus", &[Amd, Nvidia], false, None),
     ]
 }
 
 fn default_repos() -> Vec<String> {
     default_ports()
         .iter()
-        .map(|p| if p.cnf { CNF_REPO.to_string() } else { String::new() })
+        .map(|p| match p.name.as_str() {
+            "CNF/larp" => CNF_REPO.to_string(),
+            "larp-amd" => LARP_AMD_REPO.to_string(),
+            VICTORY_NAME => VICTORY_REPO.to_string(),
+            _ => String::new(),
+        })
         .collect()
 }
 
@@ -237,7 +307,7 @@ fn path_row(ui: &mut egui::Ui, p: &Palette, full_w: f32, field: &mut String, hin
         clicked = ui
             .add_sized(
                 vec2(BTN_W, H),
-                egui::Button::new("Browse").stroke(Stroke::new(1.0_f32, p.outline)),
+                egui::Button::new(tr("Browse", "Parcourir", "Обзор")).stroke(Stroke::new(1.0_f32, p.outline)),
             )
             .clicked();
     });
@@ -264,7 +334,7 @@ fn port_row(ui: &mut egui::Ui, p: &Palette, icons: &Icons, entry: &PortEntry, se
             text_color,
         );
         let under = if selected { p.select_fill } else { p.field };
-        draw_badge(&painter, p, rect.right() - 8.0, cy, entry.stable, under);
+        draw_badge(&painter, p, rect.right() - 8.0, cy, entry.stable, entry.rt, under);
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -293,9 +363,20 @@ struct Config {
     cnf_vendor: u8,
     /// 0 = auto (by VRAM), 1 = Series X, 2 = Series S
     cnf_console: u8,
+    lang: Lang,
+    /// Victory Bogdy start mode: 0 = standard, 1 = Series S + AMD FSR, 2 = native 1440p
+    victory_mode: u8,
+    /// Victory Bogdy: path of the BCPack tables file (VICTORY_BCPACK_TABLES)
+    victory_tables: String,
+    /// Look for a new launcher version at every start
+    check_updates: bool,
+    /// GitHub repository to look for launcher updates (empty = built-in default)
+    launcher_repo: String,
+    /// Settings window tab: 0 = general, 1 = keys
+    settings_tab: u8,
 }
 
-const PORTS_REV: u32 = 2;
+const PORTS_REV: u32 = 4;
 
 fn ports_rev_zero() -> u32 {
     0
@@ -319,6 +400,12 @@ impl Default for Config {
             ports_rev: PORTS_REV,
             cnf_vendor: 0,
             cnf_console: 0,
+            lang: Lang::En,
+            victory_mode: 0,
+            victory_tables: String::new(),
+            check_updates: true,
+            launcher_repo: String::new(),
+            settings_tab: 0,
         }
     }
 }
@@ -335,10 +422,16 @@ fn config_path() -> PathBuf {
 }
 
 fn load_config() -> Config {
-    let mut cfg: Config = std::fs::read_to_string(config_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let raw = std::fs::read_to_string(config_path()).ok();
+    let mut cfg: Config = match raw.as_deref().map(serde_json::from_str::<Config>) {
+        Some(Ok(c)) => c,
+        Some(Err(_)) => {
+            // Unreadable file: keep a copy instead of silently overwriting the user's settings.
+            let _ = std::fs::rename(config_path(), config_path().with_extension("json.bak"));
+            Config::default()
+        }
+        None => Config::default(),
+    };
     if cfg.ports_rev < 1 {
         if !cfg.port_exes.is_empty() {
             cfg.port_exes.insert(0, String::new());
@@ -362,8 +455,33 @@ fn load_config() -> Config {
         let cnf_exe = if old_sel == 9 { String::new() } else { cfg.port_exes[old_sel].clone() };
         cfg.port_exes = vec![cnf_exe, iresus_exe];
         cfg.port_dirs = vec![String::new(), iresus_dir];
-        cfg.port_repos = default_repos();
+        cfg.port_repos = vec![CNF_REPO.to_string(), String::new()];
         cfg.selected_port = if old_sel == 9 { 1 } else { 0 };
+        cfg.ports_rev = 2;
+    }
+    if cfg.ports_rev < 3 {
+        // rev 2 list: 0 = CNF/larp, 1 = Iresus.  rev 3: 0 = CNF/larp, 1 = larp-amd, 2 = Iresus.
+        cfg.port_exes.resize(2, String::new());
+        cfg.port_dirs.resize(2, String::new());
+        cfg.port_exes.insert(1, String::new());
+        cfg.port_dirs.insert(1, String::new());
+        cfg.port_repos = vec![CNF_REPO.to_string(), LARP_AMD_REPO.to_string(), String::new()];
+        if cfg.selected_port >= 1 {
+            cfg.selected_port += 1;
+        }
+        cfg.ports_rev = 3;
+    }
+    if cfg.ports_rev < 4 {
+        // rev 3: 0 CNF/larp, 1 larp-amd, 2 Iresus.  rev 4: 0 CNF/larp, 1 larp-amd, 2 Victory Bogdy, 3 Iresus.
+        cfg.port_exes.resize(3, String::new());
+        cfg.port_dirs.resize(3, String::new());
+        cfg.port_repos.resize(3, String::new());
+        cfg.port_exes.insert(2, String::new());
+        cfg.port_dirs.insert(2, String::new());
+        cfg.port_repos.insert(2, VICTORY_REPO.to_string());
+        if cfg.selected_port >= 2 {
+            cfg.selected_port += 1;
+        }
         cfg.ports_rev = PORTS_REV;
     }
     let n = default_ports().len();
@@ -379,19 +497,31 @@ fn load_config() -> Config {
             cfg.port_repos.push(defaults.get(i).cloned().unwrap_or_default());
         }
     }
-    // CNF/larp is configured with the game FOLDER (port_dirs[0]); keep an old exe choice.
-    if cfg.port_dirs[0].trim().is_empty() && !cfg.port_exes[0].trim().is_empty() {
-        if let Some(parent) = Path::new(&cfg.port_exes[0]).parent() {
-            cfg.port_dirs[0] = parent.to_string_lossy().to_string();
+    cfg.selected_port = cfg.selected_port.min(n.saturating_sub(1));
+    cfg.victory_mode = cfg.victory_mode.min(2);
+    cfg.settings_tab = cfg.settings_tab.min(1);
+    set_lang(cfg.lang);
+    cfg
+}
+
+/// Writes to a temporary file, then renames it over the target: a crash in the middle
+/// never leaves a half-written file behind.
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, data)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let r = std::fs::write(path, data);
+            let _ = std::fs::remove_file(&tmp);
+            r
         }
     }
-    cfg.selected_port = cfg.selected_port.min(n.saturating_sub(1));
-    cfg
 }
 
 fn save_config(cfg: &Config) {
     if let Ok(s) = serde_json::to_string_pretty(cfg) {
-        let _ = std::fs::write(config_path(), s);
+        let _ = write_atomic(&config_path(), s.as_bytes());
     }
 }
 
@@ -474,39 +604,82 @@ fn http_agent(secs: u64) -> ureq::Agent {
         .build()
 }
 
-fn parse_version(v: &str) -> Vec<u32> {
-    v.trim()
-        .trim_start_matches(|c: char| c == 'v' || c == 'V')
-        .split(|c: char| !c.is_ascii_digit())
+/// "v1.2.0-beta.1" -> ([1, 2, 0], true): the numbers, and whether it is a pre-release.
+fn split_version(v: &str) -> (Vec<u32>, bool) {
+    let t = v.trim().trim_start_matches(|c: char| c == 'v' || c == 'V');
+    let core_end = t.find(|c: char| c == '-' || c == '+').unwrap_or(t.len());
+    let pre = t[core_end..].starts_with('-');
+    let nums = t[..core_end]
+        .split('.')
         .filter(|p| !p.is_empty())
-        .map(|p| p.parse().unwrap_or(0))
-        .collect()
+        .map(|p| p.trim().parse().unwrap_or(0))
+        .collect();
+    (nums, pre)
 }
 
 fn is_newer(a: &str, b: &str) -> bool {
-    let (mut x, mut y) = (parse_version(a), parse_version(b));
+    let ((mut x, xp), (mut y, yp)) = (split_version(a), split_version(b));
     let n = x.len().max(y.len());
     x.resize(n, 0);
     y.resize(n, 0);
-    x > y
+    if x != y {
+        return x > y;
+    }
+    // Same numbers: a final release is newer than its own pre-release.
+    !xp && yp
 }
 
-fn fetch_latest_release(repo_url: &str) -> Option<(String, String)> {
-    let (o, r) = parse_github(repo_url)?;
-    let body = http_agent(8)
-        .get(&format!("https://api.github.com/repos/{o}/{r}/releases/latest"))
+/// Newest published (not draft, not pre-release) release of the launcher's own repository.
+/// `Ok(None)`: the repository answers but has no release yet.
+fn fetch_latest_release(repo_url: &str) -> Result<Option<(String, String)>, String> {
+    let (o, r) = parse_github(repo_url)
+        .ok_or_else(|| tr("Not a GitHub link", "Ce n'est pas un lien GitHub", "Это не ссылка GitHub").to_string())?;
+    let answer = http_agent(10)
+        .get(&format!("https://api.github.com/repos/{o}/{r}/releases?per_page=20"))
         .set("Accept", "application/vnd.github+json")
-        .call()
-        .ok()?
-        .into_string()
-        .ok()?;
-    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
-    let tag = v["tag_name"].as_str()?.to_string();
-    let url = v["html_url"]
-        .as_str()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("https://github.com/{o}/{r}/releases/latest"));
-    Some((tag, url))
+        .call();
+    let body = match answer {
+        Ok(ok) => ok.into_string().map_err(|e| e.to_string())?,
+        Err(ureq::Error::Status(404, _)) => {
+            return Err(tr(
+                "Repository not found (check the update source)",
+                "Dépôt introuvable (vérifie la source de mise à jour)",
+                "Репозиторий не найден (проверьте источник обновлений)",
+            )
+            .to_string())
+        }
+        Err(ureq::Error::Status(403, _)) | Err(ureq::Error::Status(429, _)) => {
+            return Err(tr(
+                "GitHub rate limit reached, try again later",
+                "Limite GitHub atteinte, réessaie plus tard",
+                "Лимит GitHub исчерпан, попробуйте позже",
+            )
+            .to_string())
+        }
+        Err(e) => {
+            return Err(format!(
+                "{}: {e}",
+                tr("Could not reach GitHub", "GitHub injoignable", "GitHub недоступен")
+            ))
+        }
+    };
+    let list: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let arr = list.as_array().ok_or_else(|| "bad answer from GitHub".to_string())?;
+    let mut best: Option<(String, String)> = None;
+    for rel in arr {
+        if rel["draft"].as_bool().unwrap_or(false) || rel["prerelease"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let Some(tag) = rel["tag_name"].as_str() else { continue };
+        let url = rel["html_url"]
+            .as_str()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("https://github.com/{o}/{r}/releases/latest"));
+        if best.as_ref().map_or(true, |(b, _)| is_newer(tag, b)) {
+            best = Some((tag.to_string(), url));
+        }
+    }
+    Ok(best)
 }
 
 fn fetch_remote_sha(repo_url: &str) -> Option<String> {
@@ -536,9 +709,9 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     let mut cmd = Command::new("certutil");
     cmd.arg("-hashfile").arg(path).arg("SHA256");
     hide_window(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("certutil is not available: {e}"))?;
+    let out = cmd.output().map_err(|e| format!("{}: {e}", tr("certutil is not available", "certutil indisponible", "certutil недоступен")))?;
     if !out.status.success() {
-        return Err("certutil could not read the file".to_string());
+        return Err(tr("certutil could not read the file", "certutil n'a pas pu lire le fichier", "certutil не смог прочитать файл").to_string());
     }
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let h: String = line.chars().filter(|c| !c.is_whitespace()).collect();
@@ -546,7 +719,7 @@ fn sha256_file(path: &Path) -> Result<String, String> {
             return Ok(h.to_lowercase());
         }
     }
-    Err("Could not read the SHA-256 of the file".to_string())
+    Err(tr("Could not read the SHA-256 of the file", "Impossible de lire le SHA-256 du fichier", "Не удалось прочитать SHA-256 файла").to_string())
 }
 
 enum RepoMsg {
@@ -610,16 +783,16 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 fn download_repo(url: &str, tx: &Sender<RepoMsg>) -> Result<PathBuf, String> {
-    let (owner, repo) = parse_github(url).ok_or_else(|| "Not a GitHub link".to_string())?;
+    let (owner, repo) = parse_github(url).ok_or_else(|| tr("Not a GitHub link", "Ce n'est pas un lien GitHub", "Это не ссылка GitHub").to_string())?;
     let work = repos_dir();
-    std::fs::create_dir_all(&work).map_err(|e| format!("Cannot create repos folder: {e}"))?;
+    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", tr("Cannot create repos folder", "Impossible de créer le dossier repos", "Не удаётся создать папку repos")))?;
     let root = work.join(format!("{owner}-{repo}"));
     let zip = work.join(format!("{owner}-{repo}.zip"));
     let tmp = work.join(format!("{owner}-{repo}.tmp"));
     let _ = std::fs::remove_dir_all(&tmp);
     let remote_sha = fetch_remote_sha(url);
 
-    let _ = tx.send(RepoMsg::Progress("Downloading…".into()));
+    let _ = tx.send(RepoMsg::Progress(tr("Downloading…", "Téléchargement…", "Загрузка…").into()));
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(60))
@@ -628,40 +801,40 @@ fn download_repo(url: &str, tx: &Sender<RepoMsg>) -> Result<PathBuf, String> {
     let resp = agent
         .get(&format!("https://github.com/{owner}/{repo}/archive/HEAD.zip"))
         .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
+        .map_err(|e| format!("{}: {e}", tr("Download failed", "Échec du téléchargement", "Ошибка загрузки")))?;
     let total: u64 = resp.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut reader = resp.into_reader();
-    let mut file = std::fs::File::create(&zip).map_err(|e| format!("Cannot write the zip: {e}"))?;
+    let mut file = std::fs::File::create(&zip).map_err(|e| format!("{}: {e}", tr("Cannot write the zip", "Impossible d'écrire le zip", "Не удаётся записать zip")))?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut got = 0u64;
     let mut last = Instant::now();
     loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("Download failed: {e}"))?;
+        let n = reader.read(&mut buf).map_err(|e| format!("{}: {e}", tr("Download failed", "Échec du téléchargement", "Ошибка загрузки")))?;
         if n == 0 {
             break;
         }
-        file.write_all(&buf[..n]).map_err(|e| format!("Cannot write the zip: {e}"))?;
+        file.write_all(&buf[..n]).map_err(|e| format!("{}: {e}", tr("Cannot write the zip", "Impossible d'écrire le zip", "Не удаётся записать zip")))?;
         got += n as u64;
         if last.elapsed() > Duration::from_millis(250) {
             last = Instant::now();
             let msg = if total > 0 {
-                format!("Downloading… {} %", got * 100 / total)
+                format!("{} {} %", tr("Downloading…", "Téléchargement…", "Загрузка…"), got * 100 / total)
             } else {
-                format!("Downloading… {:.1} MB", got as f64 / 1_048_576.0)
+                format!("{} {:.1} MB", tr("Downloading…", "Téléchargement…", "Загрузка…"), got as f64 / 1_048_576.0)
             };
             let _ = tx.send(RepoMsg::Progress(msg));
         }
     }
     drop(file);
 
-    let _ = tx.send(RepoMsg::Progress("Unpacking…".into()));
-    std::fs::create_dir_all(&tmp).map_err(|e| format!("Cannot unpack: {e}"))?;
+    let _ = tx.send(RepoMsg::Progress(tr("Unpacking…", "Décompression…", "Распаковка…").into()));
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tr("Cannot unpack", "Impossible de décompresser", "Не удаётся распаковать")))?;
     let mut cmd = Command::new("tar");
     cmd.arg("-xf").arg(&zip).arg("-C").arg(&tmp);
     hide_window(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("tar.exe not found: {e}"))?;
+    let out = cmd.output().map_err(|e| format!("{}: {e}", tr("tar.exe not found", "tar.exe introuvable", "tar.exe не найден")))?;
     if !out.status.success() {
-        return Err(format!("Unpacking failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!("{}: {}", tr("Unpacking failed", "Échec de la décompression", "Ошибка распаковки"), String::from_utf8_lossy(&out.stderr).trim()));
     }
     let inner = std::fs::read_dir(&tmp)
         .map_err(|e| e.to_string())?
@@ -669,7 +842,7 @@ fn download_repo(url: &str, tx: &Sender<RepoMsg>) -> Result<PathBuf, String> {
         .find(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
         .map(|e| e.path())
         .unwrap_or_else(|| tmp.clone());
-    copy_tree(&inner, &root).map_err(|e| format!("Cannot copy the files: {e}"))?;
+    copy_tree(&inner, &root).map_err(|e| format!("{}: {e}", tr("Cannot copy the files", "Impossible de copier les fichiers", "Не удаётся скопировать файлы")))?;
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_file(&zip);
     if let Some(sha) = remote_sha {
@@ -680,27 +853,27 @@ fn download_repo(url: &str, tx: &Sender<RepoMsg>) -> Result<PathBuf, String> {
 
 // ───────────────────────── CNF/larp (GitHub releases) ─────────────────────────
 
-fn cnf_dir_name(v: Vendor) -> &'static str {
+fn cnf_dir_name(slug: &str, v: Vendor) -> String {
     match v {
-        Vendor::Nvidia => "larp-nvidia",
-        Vendor::Amd => "larp-amd",
+        Vendor::Nvidia => format!("{slug}-nvidia"),
+        Vendor::Amd => format!("{slug}-amd"),
     }
 }
 
-fn cnf_root(v: Vendor) -> PathBuf {
-    repos_dir().join(cnf_dir_name(v))
+fn cnf_root(slug: &str, v: Vendor) -> PathBuf {
+    repos_dir().join(cnf_dir_name(slug, v))
 }
 
-fn cnf_installed(v: Vendor) -> bool {
-    cnf_root(v).join("bin").join("larp.exe").is_file()
+fn cnf_installed(slug: &str, v: Vendor) -> bool {
+    cnf_root(slug, v).join("bin").join("larp.exe").is_file()
 }
 
-fn cnf_tag_path(v: Vendor) -> PathBuf {
-    repos_dir().join(format!("{}.tag", cnf_dir_name(v)))
+fn cnf_tag_path(slug: &str, v: Vendor) -> PathBuf {
+    repos_dir().join(format!("{}.tag", cnf_dir_name(slug, v)))
 }
 
-fn read_cnf_tag(v: Vendor) -> Option<String> {
-    let t = std::fs::read_to_string(cnf_tag_path(v)).ok()?;
+fn read_cnf_tag(slug: &str, v: Vendor) -> Option<String> {
+    let t = std::fs::read_to_string(cnf_tag_path(slug, v)).ok()?;
     let t = t.trim().to_string();
     if t.is_empty() { None } else { Some(t) }
 }
@@ -725,58 +898,88 @@ struct CnfAsset {
 /// (NVIDIA lives in the "Stable" release, AMD in the "AMD Radeon [Test]" pre-release,
 /// so `/releases/latest` is not enough: the whole list is scanned, newest first.)
 fn find_cnf_asset(repo_url: &str, v: Vendor) -> Result<CnfAsset, String> {
-    let (o, r) = parse_github(repo_url).ok_or_else(|| "Not a GitHub link".to_string())?;
+    let (o, r) = parse_github(repo_url).ok_or_else(|| tr("Not a GitHub link", "Ce n'est pas un lien GitHub", "Это не ссылка GitHub").to_string())?;
     let body = http_agent(20)
         .get(&format!("https://api.github.com/repos/{o}/{r}/releases?per_page=30"))
         .set("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| format!("Cannot reach GitHub: {e}"))?
+        .map_err(|e| format!("{}: {e}", tr("Cannot reach GitHub", "GitHub injoignable", "GitHub недоступен")))?
         .into_string()
-        .map_err(|e| format!("Cannot read the GitHub answer: {e}"))?;
+        .map_err(|e| format!("{}: {e}", tr("Cannot read the GitHub answer", "Réponse de GitHub illisible", "Не удаётся прочитать ответ GitHub")))?;
     let list: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("Bad answer from GitHub: {e}"))?;
-    let want = match v {
-        Vendor::Nvidia => "nvidia",
-        Vendor::Amd => "amd",
+        serde_json::from_str(&body).map_err(|e| format!("{}: {e}", tr("Bad answer from GitHub", "Réponse invalide de GitHub", "Некорректный ответ GitHub")))?;
+    let (own, other) = match v {
+        Vendor::Nvidia => ("nvidia", "amd"),
+        Vendor::Amd => ("amd", "nvidia"),
     };
-    let arr = list.as_array().ok_or_else(|| "Bad answer from GitHub".to_string())?;
-    for rel in arr {
-        if rel["draft"].as_bool().unwrap_or(false) {
-            continue;
-        }
-        let tag = rel["tag_name"].as_str().unwrap_or("").to_string();
-        let Some(assets) = rel["assets"].as_array() else { continue };
-        for a in assets {
-            let name = a["name"].as_str().unwrap_or("");
-            let l = name.to_ascii_lowercase();
-            if l.ends_with(".zip")
-                && l.contains("windows")
-                && l.contains(want)
-                && l.contains("full")
-            {
+    let arr = list.as_array().ok_or_else(|| tr("Bad answer from GitHub", "Réponse invalide de GitHub", "Некорректный ответ GitHub").to_string())?;
+    // Pass 1 (strict): a zip for this GPU, never the other GPU's build (CNF/larp ships one zip per GPU).
+    // Pass 2 (loose): forks that ship a single build for every GPU may name it after either vendor.
+    for strict in [true, false] {
+        for rel in arr {
+            if rel["draft"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let tag = rel["tag_name"].as_str().unwrap_or("").to_string();
+            let Some(assets) = rel["assets"].as_array() else { continue };
+            let mut best: Option<(i32, CnfAsset)> = None;
+            for a in assets {
+                let name = a["name"].as_str().unwrap_or("");
+                let l = name.to_ascii_lowercase();
+                if !l.ends_with(".zip")
+                    || l.contains("linux")
+                    || l.contains("proton")
+                    || l.contains("update")
+                {
+                    continue;
+                }
+                let full = l.contains("full");
+                let own_named = l.contains(own);
+                let other_named = l.contains(other);
+                if strict {
+                    if other_named || (!full && !own_named) {
+                        continue;
+                    }
+                } else if !full && !own_named && !other_named {
+                    continue;
+                }
+                let score = (full as i32) * 4 + (own_named as i32) * 2 + (l.contains("windows") as i32);
                 let Some(url) = a["browser_download_url"].as_str() else { continue };
-                return Ok(CnfAsset {
-                    tag,
-                    name: name.to_string(),
-                    url: url.to_string(),
-                    size: a["size"].as_u64().unwrap_or(0),
-                    sha256: a["digest"]
-                        .as_str()
-                        .and_then(|d| d.strip_prefix("sha256:"))
-                        .map(|d| d.to_lowercase()),
-                });
+                if best.as_ref().map_or(true, |(b, _)| score > *b) {
+                    best = Some((
+                        score,
+                        CnfAsset {
+                            tag: tag.clone(),
+                            name: name.to_string(),
+                            url: url.to_string(),
+                            size: a["size"].as_u64().unwrap_or(0),
+                            sha256: a["digest"]
+                                .as_str()
+                                .and_then(|d| d.strip_prefix("sha256:"))
+                                .map(|d| d.to_lowercase()),
+                        },
+                    ));
+                }
+            }
+            if let Some((_, asset)) = best {
+                return Ok(asset);
             }
         }
     }
-    Err(format!("No Windows {} FULL zip found in the releases of {o}/{r}", want.to_uppercase()))
+    Err(format!("{} {o}/{r}", tr("No installable zip found in the releases of", "Aucun zip installable dans les releases de", "Нет подходящего zip в релизах")))
 }
 
 fn fetch_cnf_latest(repo_url: &str, v: Vendor) -> Option<String> {
     find_cnf_asset(repo_url, v).ok().map(|a| format!("{}|{}", a.tag, a.name))
 }
 
-fn find_larp_root(dir: &Path, depth: u32) -> Option<PathBuf> {
-    if dir.join("bin").join("larp.exe").is_file() {
+/// Folder (at most `depth` levels down) that contains the file `marker` (path components).
+fn find_root_with(dir: &Path, marker: &[&str], depth: u32) -> Option<PathBuf> {
+    let mut probe = dir.to_path_buf();
+    for m in marker {
+        probe.push(m);
+    }
+    if probe.is_file() {
         return Some(dir.to_path_buf());
     }
     if depth == 0 {
@@ -784,7 +987,7 @@ fn find_larp_root(dir: &Path, depth: u32) -> Option<PathBuf> {
     }
     for e in std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()) {
         if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            if let Some(found) = find_larp_root(&e.path(), depth - 1) {
+            if let Some(found) = find_root_with(&e.path(), marker, depth - 1) {
                 return Some(found);
             }
         }
@@ -792,38 +995,94 @@ fn find_larp_root(dir: &Path, depth: u32) -> Option<PathBuf> {
     None
 }
 
-/// Like `copy_tree`, but never overwrites the user's own settings on an update.
-fn copy_tree_keep(src: &Path, dst: &Path) -> std::io::Result<()> {
-    const KEEP: [&str; 3] = ["options.ini", "controls.ini", "game-dir.txt"];
-    std::fs::create_dir_all(dst)?;
-    for e in std::fs::read_dir(src)? {
-        let e = e?;
-        let to = dst.join(e.file_name());
-        if e.file_type()?.is_dir() {
-            copy_tree_keep(&e.path(), &to)?;
-        } else {
-            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-            if KEEP.contains(&name.as_str()) && to.exists() {
-                continue;
-            }
-            std::fs::copy(e.path(), &to)?;
+/// Files that an update never overwrites (the user's own settings).
+const KEEP_FILES: [&str; 4] = ["options.ini", "controls.ini", "game-dir.txt", "victory.toml"];
+
+/// Folders of a port that hold the player's own data: an update never overwrites them.
+const KEEP_DIRS: [&str; 4] = ["data", "cache", "logs", "saves"];
+
+fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        let k = r.read(&mut buf[n..])?;
+        if k == 0 {
+            break;
         }
+        n += k;
     }
-    Ok(())
+    Ok(n)
 }
 
-fn download_cnf(url: &str, v: Vendor, tx: &Sender<RepoMsg>) -> Result<PathBuf, String> {
-    let _ = tx.send(RepoMsg::Progress("Looking for the latest release…".into()));
-    let asset = find_cnf_asset(url, v)?;
+/// Same size and same bytes.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
+    let mut ba = vec![0u8; 64 * 1024];
+    let mut bb = vec![0u8; 64 * 1024];
+    loop {
+        let (Ok(na), Ok(nb)) = (read_full(&mut fa, &mut ba), read_full(&mut fb, &mut bb)) else { return false };
+        if na != nb || ba[..na] != bb[..nb] {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+    }
+}
 
+/// Incremental update: copies only the files that are new or changed, leaves identical files
+/// alone, never overwrites the user's own settings and never touches `data\`, `cache\`, `logs\`.
+/// Returns (copied, unchanged).
+fn copy_tree_keep(src: &Path, dst: &Path) -> std::io::Result<(u64, u64)> {
+    fn walk(src: &Path, dst: &Path, top: bool, stats: &mut (u64, u64)) -> std::io::Result<()> {
+        std::fs::create_dir_all(dst)?;
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            let to = dst.join(e.file_name());
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if e.file_type()?.is_dir() {
+                if top && KEEP_DIRS.contains(&name.as_str()) && to.exists() {
+                    continue;
+                }
+                walk(&e.path(), &to, false, stats)?;
+            } else {
+                if to.exists() {
+                    if KEEP_FILES.contains(&name.as_str()) || same_file(&e.path(), &to) {
+                        stats.1 += 1;
+                        continue;
+                    }
+                }
+                std::fs::copy(e.path(), &to)?;
+                stats.0 += 1;
+            }
+        }
+        Ok(())
+    }
+    let mut stats = (0u64, 0u64);
+    walk(src, dst, true, &mut stats)?;
+    Ok(stats)
+}
+
+/// Downloads a release zip, checks its SHA-256 (when GitHub gives one), unpacks it and copies
+/// the folder that contains `marker` into `root` without touching the user's own files.
+fn download_zip_asset(
+    asset: &CnfAsset,
+    work_name: &str,
+    root: &Path,
+    marker: &[&str],
+    tag_path: &Path,
+    tx: &Sender<RepoMsg>,
+) -> Result<PathBuf, String> {
     let work = repos_dir();
-    std::fs::create_dir_all(&work).map_err(|e| format!("Cannot create repos folder: {e}"))?;
-    let root = cnf_root(v);
-    let zip = work.join(format!("{}.zip", cnf_dir_name(v)));
-    let tmp = work.join(format!("{}.tmp", cnf_dir_name(v)));
+    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", tr("Cannot create repos folder", "Impossible de créer le dossier repos", "Не удаётся создать папку repos")))?;
+    let zip = work.join(format!("{work_name}.zip"));
+    let tmp = work.join(format!("{work_name}.tmp"));
     let _ = std::fs::remove_dir_all(&tmp);
 
-    let _ = tx.send(RepoMsg::Progress(format!("Downloading {}…", asset.tag)));
+    let _ = tx.send(RepoMsg::Progress(format!("{} {}…", tr("Downloading", "Téléchargement de", "Загрузка"), asset.tag)));
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(60))
@@ -832,30 +1091,30 @@ fn download_cnf(url: &str, v: Vendor, tx: &Sender<RepoMsg>) -> Result<PathBuf, S
     let resp = agent
         .get(&asset.url)
         .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
+        .map_err(|e| format!("{}: {e}", tr("Download failed", "Échec du téléchargement", "Ошибка загрузки")))?;
     let total: u64 = resp
         .header("Content-Length")
         .and_then(|h| h.parse().ok())
         .filter(|n| *n > 0)
         .unwrap_or(asset.size);
     let mut reader = resp.into_reader();
-    let mut file = std::fs::File::create(&zip).map_err(|e| format!("Cannot write the zip: {e}"))?;
+    let mut file = std::fs::File::create(&zip).map_err(|e| format!("{}: {e}", tr("Cannot write the zip", "Impossible d'écrire le zip", "Не удаётся записать zip")))?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut got = 0u64;
     let mut last = Instant::now();
     loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("Download failed: {e}"))?;
+        let n = reader.read(&mut buf).map_err(|e| format!("{}: {e}", tr("Download failed", "Échec du téléchargement", "Ошибка загрузки")))?;
         if n == 0 {
             break;
         }
-        file.write_all(&buf[..n]).map_err(|e| format!("Cannot write the zip: {e}"))?;
+        file.write_all(&buf[..n]).map_err(|e| format!("{}: {e}", tr("Cannot write the zip", "Impossible d'écrire le zip", "Не удаётся записать zip")))?;
         got += n as u64;
         if last.elapsed() > Duration::from_millis(250) {
             last = Instant::now();
             let msg = if total > 0 {
-                format!("Downloading {}… {} %", asset.tag, (got * 100 / total).min(100))
+                format!("{} {}… {} %", tr("Downloading", "Téléchargement de", "Загрузка"), asset.tag, (got * 100 / total).min(100))
             } else {
-                format!("Downloading {}… {:.1} MB", asset.tag, got as f64 / 1_048_576.0)
+                format!("{} {}… {:.1} MB", tr("Downloading", "Téléchargement de", "Загрузка"), asset.tag, got as f64 / 1_048_576.0)
             };
             let _ = tx.send(RepoMsg::Progress(msg));
         }
@@ -863,30 +1122,539 @@ fn download_cnf(url: &str, v: Vendor, tx: &Sender<RepoMsg>) -> Result<PathBuf, S
     drop(file);
 
     if let Some(expected) = &asset.sha256 {
-        let _ = tx.send(RepoMsg::Progress("Verifying the download…".into()));
+        let _ = tx.send(RepoMsg::Progress(tr("Verifying the download…", "Vérification du téléchargement…", "Проверка загрузки…").into()));
         let got_hash = sha256_file(&zip)?;
         if !got_hash.eq_ignore_ascii_case(expected) {
             let _ = std::fs::remove_file(&zip);
-            return Err("The downloaded zip does not match its SHA-256 (corrupted download)".into());
+            return Err(tr("The downloaded zip does not match its SHA-256 (corrupted download)", "Le zip téléchargé ne correspond pas à son SHA-256 (téléchargement corrompu)", "Скачанный zip не совпадает с SHA-256 (повреждённая загрузка)").into());
         }
     }
 
-    let _ = tx.send(RepoMsg::Progress("Unpacking…".into()));
-    std::fs::create_dir_all(&tmp).map_err(|e| format!("Cannot unpack: {e}"))?;
+    let _ = tx.send(RepoMsg::Progress(tr("Unpacking…", "Décompression…", "Распаковка…").into()));
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tr("Cannot unpack", "Impossible de décompresser", "Не удаётся распаковать")))?;
     let mut cmd = Command::new("tar");
     cmd.arg("-xf").arg(&zip).arg("-C").arg(&tmp);
     hide_window(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("tar.exe not found: {e}"))?;
+    let out = cmd.output().map_err(|e| format!("{}: {e}", tr("tar.exe not found", "tar.exe introuvable", "tar.exe не найден")))?;
     if !out.status.success() {
-        return Err(format!("Unpacking failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!("{}: {}", tr("Unpacking failed", "Échec de la décompression", "Ошибка распаковки"), String::from_utf8_lossy(&out.stderr).trim()));
     }
-    let inner = find_larp_root(&tmp, 3)
-        .ok_or_else(|| "The archive has no bin\\larp.exe inside".to_string())?;
-    copy_tree_keep(&inner, &root).map_err(|e| format!("Cannot copy the files: {e}"))?;
+    let inner = find_root_with(&tmp, marker, 3).ok_or_else(|| {
+        format!(
+            "{} {}",
+            tr("The archive has no", "L'archive ne contient pas", "В архиве нет"),
+            marker.join("\\")
+        )
+    })?;
+    let _ = tx.send(RepoMsg::Progress(tr("Updating the changed files…", "Mise à jour des fichiers modifiés…", "Обновление изменённых файлов…").into()));
+    let (copied, unchanged) = copy_tree_keep(&inner, root).map_err(|e| format!("{}: {e}", tr("Cannot copy the files", "Impossible de copier les fichiers", "Не удаётся скопировать файлы")))?;
+    let _ = tx.send(RepoMsg::Progress(format!(
+        "{copied} {} · {unchanged} {}",
+        tr("files updated", "fichiers mis à jour", "файлов обновлено"),
+        tr("unchanged", "inchangés", "без изменений")
+    )));
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_file(&zip);
-    let _ = std::fs::write(cnf_tag_path(v), format!("{}|{}", asset.tag, asset.name));
-    Ok(root)
+    let _ = std::fs::write(tag_path, format!("{}|{}", asset.tag, asset.name));
+    Ok(root.to_path_buf())
+}
+
+fn download_cnf(url: &str, slug: &str, v: Vendor, tx: &Sender<RepoMsg>) -> Result<PathBuf, String> {
+    let _ = tx.send(RepoMsg::Progress(tr("Looking for the latest release…", "Recherche de la dernière version…", "Поиск последней версии…").into()));
+    let asset = find_cnf_asset(url, v)?;
+    download_zip_asset(
+        &asset,
+        &cnf_dir_name(slug, v),
+        &cnf_root(slug, v),
+        &["bin", "larp.exe"],
+        &cnf_tag_path(slug, v),
+        tx,
+    )
+}
+
+// ───────────────────────── Victory Bogdy (GitHub releases) ─────────────────────────
+
+fn victory_root() -> PathBuf {
+    repos_dir().join(VICTORY_SLUG)
+}
+
+fn victory_installed() -> bool {
+    victory_root().join("victory-amd.exe").is_file()
+}
+
+fn victory_tag_path() -> PathBuf {
+    repos_dir().join(format!("{VICTORY_SLUG}.tag"))
+}
+
+/// Which "version|mode" pairs already went through the first shader/pipeline preparation.
+fn victory_prep_path() -> PathBuf {
+    repos_dir().join(format!("{VICTORY_SLUG}.prepared"))
+}
+
+/// Versions for which the AMD FSR SDK install script already ran.
+fn victory_fsr_path() -> PathBuf {
+    repos_dir().join(format!("{VICTORY_SLUG}.fsr"))
+}
+
+fn read_victory_tag() -> Option<String> {
+    let t = std::fs::read_to_string(victory_tag_path()).ok()?;
+    let t = t.trim().to_string();
+    if t.is_empty() { None } else { Some(t) }
+}
+
+/// Only the version part of the stored "tag|zip name".
+fn victory_version() -> String {
+    read_victory_tag()
+        .map(|t| t.split('|').next().unwrap_or("").to_string())
+        .unwrap_or_default()
+}
+
+const VICTORY_MODES: [&str; 3] = ["standard", "fsr", "1440p"];
+const VICTORY_SCRIPTS: [&str; 3] = ["PLAY_AMD.cmd", "PLAY_AMD_FSR.cmd", "PLAY_AMD_1440P.cmd"];
+
+fn victory_prep_key(mode: u8) -> String {
+    format!("{}|{}", victory_version(), VICTORY_MODES[(mode as usize).min(2)])
+}
+
+fn marker_has(path: &Path, key: &str) -> bool {
+    std::fs::read_to_string(path)
+        .map(|t| t.lines().any(|l| l.trim() == key))
+        .unwrap_or(false)
+}
+
+fn marker_add(path: &Path, key: &str) {
+    if marker_has(path, key) {
+        return;
+    }
+    let mut t = std::fs::read_to_string(path).unwrap_or_default();
+    if !t.is_empty() && !t.ends_with('\n') {
+        t.push('\n');
+    }
+    t.push_str(key);
+    t.push('\n');
+    let _ = write_atomic(path, t.as_bytes());
+}
+
+/// Newest release whose tag looks like `v1.4.0` (the repository also hosts the launcher's own
+/// releases, tagged `launcher-v…`) and that carries a Windows zip. Pre-releases count: the
+/// project publishes everything as such.
+fn find_victory_asset(repo_url: &str) -> Result<CnfAsset, String> {
+    let (o, r) = parse_github(repo_url).ok_or_else(|| tr("Not a GitHub link", "Ce n'est pas un lien GitHub", "Это не ссылка GitHub").to_string())?;
+    let body = http_agent(20)
+        .get(&format!("https://api.github.com/repos/{o}/{r}/releases?per_page=30"))
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("{}: {e}", tr("Cannot reach GitHub", "GitHub injoignable", "GitHub недоступен")))?
+        .into_string()
+        .map_err(|e| format!("{}: {e}", tr("Cannot read the GitHub answer", "Réponse de GitHub illisible", "Не удаётся прочитать ответ GitHub")))?;
+    let list: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("{}: {e}", tr("Bad answer from GitHub", "Réponse invalide de GitHub", "Некорректный ответ GitHub")))?;
+    let arr = list.as_array().ok_or_else(|| tr("Bad answer from GitHub", "Réponse invalide de GitHub", "Некорректный ответ GitHub").to_string())?;
+    for rel in arr {
+        if rel["draft"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let tag = rel["tag_name"].as_str().unwrap_or("").to_string();
+        let after_v = tag.trim_start_matches(|c: char| c == 'v' || c == 'V');
+        let looks_like_game = tag.starts_with(|c: char| c == 'v' || c == 'V')
+            && after_v.chars().next().map_or(false, |c| c.is_ascii_digit());
+        if !looks_like_game {
+            continue;
+        }
+        let Some(assets) = rel["assets"].as_array() else { continue };
+        let mut best: Option<(i32, CnfAsset)> = None;
+        for a in assets {
+            let name = a["name"].as_str().unwrap_or("");
+            let l = name.to_ascii_lowercase();
+            if !l.ends_with(".zip") || !l.contains("windows") || l.contains("source") || l.contains("launcher") {
+                continue;
+            }
+            // x86-64-v3 runs on every recent CPU (Intel Haswell+, Ryzen); znver2 needs a Ryzen.
+            let score = (l.contains("x86-64-v3") as i32) * 4 + (l.contains("generic") as i32) * 3 + (l.contains("znver2") as i32) * 2 + 1;
+            let Some(url) = a["browser_download_url"].as_str() else { continue };
+            if best.as_ref().map_or(true, |(b, _)| score > *b) {
+                best = Some((
+                    score,
+                    CnfAsset {
+                        tag: tag.clone(),
+                        name: name.to_string(),
+                        url: url.to_string(),
+                        size: a["size"].as_u64().unwrap_or(0),
+                        sha256: a["digest"]
+                            .as_str()
+                            .and_then(|d| d.strip_prefix("sha256:"))
+                            .map(|d| d.to_lowercase()),
+                    },
+                ));
+            }
+        }
+        if let Some((_, asset)) = best {
+            return Ok(asset);
+        }
+    }
+    Err(format!("{} {o}/{r}", tr("No installable zip found in the releases of", "Aucun zip installable dans les releases de", "Нет подходящего zip в релизах")))
+}
+
+fn fetch_victory_latest(repo_url: &str) -> Option<String> {
+    find_victory_asset(repo_url).ok().map(|a| format!("{}|{}", a.tag, a.name))
+}
+
+fn download_victory(url: &str, tx: &Sender<RepoMsg>) -> Result<PathBuf, String> {
+    let _ = tx.send(RepoMsg::Progress(tr("Looking for the latest release…", "Recherche de la dernière version…", "Поиск последней версии…").into()));
+    let asset = find_victory_asset(url)?;
+    download_zip_asset(&asset, VICTORY_SLUG, &victory_root(), &["victory-amd.exe"], &victory_tag_path(), tx)
+}
+
+/// PowerShell 7 (`pwsh`): the Victory scripts do not run on the old Windows PowerShell 5.
+fn find_pwsh() -> Option<PathBuf> {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            cands.push(dir.join("pwsh.exe"));
+        }
+    }
+    for var in ["ProgramFiles", "ProgramW6432"] {
+        if let Some(pf) = std::env::var_os(var) {
+            cands.push(PathBuf::from(pf).join("PowerShell").join("7").join("pwsh.exe"));
+        }
+    }
+    if let Some(found) = cands.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    // Microsoft Store installs only expose an app-execution alias that `is_file` cannot see.
+    let mut cmd = Command::new("pwsh");
+    cmd.args(["-NoProfile", "-Command", "exit 0"]);
+    hide_window(&mut cmd);
+    match cmd.status() {
+        Ok(s) if s.success() => Some(PathBuf::from("pwsh")),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum VStep {
+    /// scripts\INSTALL_AMD_FSR.ps1
+    Fsr,
+    /// scripts\PREPARE_AMD.ps1 (shaders + pipelines, done once per version and mode)
+    Prepare,
+}
+
+struct VictoryJob {
+    root: PathBuf,
+    pwsh: PathBuf,
+    game_dir: PathBuf,
+    tables: PathBuf,
+    steps: Vec<VStep>,
+    version: String,
+    mode: u8,
+}
+
+enum PrepMsg {
+    Progress(String),
+    Done(Result<(), String>),
+}
+
+/// Runs a script of the port in a visible PowerShell 7 console (these steps print their progress
+/// and can take minutes) and returns its exit code.
+fn run_victory_script(job: &VictoryJob, script: &Path) -> Result<i32, String> {
+    let mut cmd = Command::new(&job.pwsh);
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script)
+        .current_dir(&job.root)
+        .env("VICTORY_GAME_DIR", &job.game_dir)
+        .env("VICTORY_BCPACK_TABLES", &job.tables);
+    let status = cmd.status().map_err(|e| {
+        format!(
+            "{}: {e}",
+            tr("Could not start PowerShell 7", "Impossible de lancer PowerShell 7", "Не удалось запустить PowerShell 7")
+        )
+    })?;
+    Ok(status.code().unwrap_or(-1))
+}
+
+fn run_victory_job(job: &VictoryJob, tx: &Sender<PrepMsg>) -> Result<(), String> {
+    for step in &job.steps {
+        match step {
+            VStep::Fsr => {
+                let script = job.root.join("scripts").join("INSTALL_AMD_FSR.ps1");
+                if !script.is_file() {
+                    continue;
+                }
+                let _ = tx.send(PrepMsg::Progress(
+                    tr("Installing the AMD FSR SDK…", "Installation du SDK AMD FSR…", "Установка AMD FSR SDK…").into(),
+                ));
+                let code = run_victory_script(job, &script)?;
+                if code == 0 {
+                    marker_add(&victory_fsr_path(), &job.version);
+                } else {
+                    // Not fatal: the play script reports a missing SDK itself.
+                    let _ = tx.send(PrepMsg::Progress(format!(
+                        "{} ({code})",
+                        tr("AMD FSR SDK install did not finish", "L'installation du SDK AMD FSR ne s'est pas terminée", "Установка AMD FSR SDK не завершилась")
+                    )));
+                }
+            }
+            VStep::Prepare => {
+                let script = job.root.join("scripts").join("PREPARE_AMD.ps1");
+                if !script.is_file() {
+                    return Err(tr(
+                        "This release has no PREPARE_AMD.ps1: the first start prepares the shaders by itself",
+                        "Cette version n'a pas de PREPARE_AMD.ps1 : le premier lancement prépare les shaders tout seul",
+                        "В этом релизе нет PREPARE_AMD.ps1: первый запуск сам подготовит шейдеры",
+                    )
+                    .into());
+                }
+                let _ = tx.send(PrepMsg::Progress(
+                    tr(
+                        "Preparing shaders and pipelines (only needed once per version)…",
+                        "Préparation des shaders et pipelines (une seule fois par version)…",
+                        "Подготовка шейдеров и пайплайнов (один раз для версии)…",
+                    )
+                    .into(),
+                ));
+                let code = run_victory_script(job, &script)?;
+                if code != 0 {
+                    return Err(format!("PREPARE_AMD.ps1: {} {code}", tr("exit code", "code de sortie", "код выхода")));
+                }
+                marker_add(
+                    &victory_prep_path(),
+                    &format!("{}|{}", job.version, VICTORY_MODES[(job.mode as usize).min(2)]),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// ───────────────────────── Shader / pipeline cache ─────────────────────────
+
+fn dir_stats(root: &Path) -> (u64, u64) {
+    let (mut bytes, mut files) = (0u64, 0u64);
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.filter_map(|e| e.ok()) {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(e.path());
+            } else if let Ok(m) = e.metadata() {
+                bytes += m.len();
+                files += 1;
+            }
+        }
+    }
+    (bytes, files)
+}
+
+fn fmt_size(b: u64) -> String {
+    let gb = tr("GB", "Go", "ГБ");
+    let mb = tr("MB", "Mo", "МБ");
+    if b >= 1 << 30 {
+        format!("{:.1} {gb}", b as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{:.0} {mb}", b as f64 / (1u64 << 20) as f64)
+    }
+}
+
+fn open_folder(p: &Path) {
+    let _ = Command::new("explorer").arg(p).spawn();
+}
+
+// ───────────────────────── controls.ini editor ─────────────────────────
+
+/// One remappable action of a `controls.ini`. `names[0]` is the key we write; the others are
+/// aliases the port also accepts (they are removed when we write the main name, otherwise an
+/// alias would silently win over it).
+struct KeyDef {
+    names: &'static [&'static str],
+    en: &'static str,
+    fr: &'static str,
+    ru: &'static str,
+    def: &'static str,
+    /// Only exists in recent larp builds (not in larp-amd).
+    newer: bool,
+}
+
+const KEY_DEFS: &[KeyDef] = &[
+    KeyDef { names: &["move_up", "moveup"], en: "Move forward / Gas", fr: "Avancer / Accélérer", ru: "Вперёд / Газ", def: "W", newer: false },
+    KeyDef { names: &["move_down", "movedown"], en: "Move backward / Brake", fr: "Reculer / Freiner", ru: "Назад / Тормоз", def: "S", newer: false },
+    KeyDef { names: &["move_left", "moveleft"], en: "Move left / Steer left", fr: "Gauche / Tourner à gauche", ru: "Влево / Руль влево", def: "A", newer: false },
+    KeyDef { names: &["move_right", "moveright"], en: "Move right / Steer right", fr: "Droite / Tourner à droite", ru: "Вправо / Руль вправо", def: "D", newer: false },
+    KeyDef { names: &["sprint", "a"], en: "Sprint / Handbrake (A)", fr: "Sprint / Frein à main (A)", ru: "Спринт / Ручник (A)", def: "Shift", newer: false },
+    KeyDef { names: &["jump", "x", "melee"], en: "Jump / Melee (X)", fr: "Saut / Mêlée (X)", ru: "Прыжок / Ближний бой (X)", def: "Space", newer: false },
+    KeyDef { names: &["reload", "b"], en: "Reload / Cancel (B)", fr: "Recharger / Annuler (B)", ru: "Перезарядка / Отмена (B)", def: "R", newer: false },
+    KeyDef { names: &["enter_vehicle", "y"], en: "Enter / exit vehicle (Y)", fr: "Monter / descendre du véhicule (Y)", ru: "Сесть / выйти из машины (Y)", def: "F", newer: false },
+    KeyDef { names: &["interact"], en: "Interact", fr: "Interagir", ru: "Взаимодействие", def: "E", newer: false },
+    KeyDef { names: &["weapon_wheel", "lb"], en: "Weapon wheel (LB)", fr: "Roue des armes (LB)", ru: "Колесо оружия (LB)", def: "Tab", newer: false },
+    KeyDef { names: &["cover", "rb"], en: "Cover / Fire from vehicle (RB)", fr: "Couvert / Tir depuis véhicule (RB)", ru: "Укрытие / Стрельба из машины (RB)", def: "Q", newer: false },
+    KeyDef { names: &["crouch", "ls"], en: "Crouch / Horn (LS)", fr: "S'accroupir / Klaxon (LS)", ru: "Присесть / Гудок (LS)", def: "Ctrl", newer: false },
+    KeyDef { names: &["look_behind", "rs"], en: "Look behind (RS)", fr: "Regarder derrière (RS)", ru: "Оглянуться (RS)", def: "C", newer: false },
+    KeyDef { names: &["focus"], en: "Focus / Special (LS+RS)", fr: "Concentration / Spécial (LS+RS)", ru: "Фокус / Особое (LS+RS)", def: "CapsLock", newer: true },
+    KeyDef { names: &["menu", "start"], en: "Pause menu (Start)", fr: "Menu pause (Start)", ru: "Меню паузы (Start)", def: "Esc", newer: false },
+    KeyDef { names: &["pause"], en: "Pause", fr: "Pause", ru: "Пауза", def: "P", newer: false },
+    KeyDef { names: &["map"], en: "Map", fr: "Carte", ru: "Карта", def: "M", newer: false },
+    KeyDef { names: &["view", "back", "select"], en: "Camera / View (Back)", fr: "Caméra / Vue (Back)", ru: "Камера / Вид (Back)", def: "V", newer: false },
+    KeyDef { names: &["confirm"], en: "Confirm in menus", fr: "Valider dans les menus", ru: "Подтвердить в меню", def: "Enter", newer: false },
+    KeyDef { names: &["cancel"], en: "Back in menus", fr: "Retour dans les menus", ru: "Назад в меню", def: "Backspace", newer: false },
+    KeyDef { names: &["dpad_up", "dpadup"], en: "D-pad up", fr: "Croix haut", ru: "Крестовина вверх", def: "Up", newer: false },
+    KeyDef { names: &["dpad_down", "dpaddown"], en: "D-pad down", fr: "Croix bas", ru: "Крестовина вниз", def: "Down", newer: false },
+    KeyDef { names: &["dpad_left", "dpadleft"], en: "D-pad left", fr: "Croix gauche", ru: "Крестовина влево", def: "Left", newer: false },
+    KeyDef { names: &["dpad_right", "dpadright"], en: "D-pad right", fr: "Croix droite", ru: "Крестовина вправо", def: "Right", newer: false },
+    KeyDef { names: &["shoot_key", "rt"], en: "Shoot fallback (RT)", fr: "Tir de secours (RT)", ru: "Выстрел запасной (RT)", def: "X", newer: false },
+    KeyDef { names: &["aim_key", "lt"], en: "Aim fallback (LT)", fr: "Visée de secours (LT)", ru: "Прицел запасной (LT)", def: "Z", newer: false },
+    KeyDef { names: &["handbrake"], en: "Handbrake (driving)", fr: "Frein à main (conduite)", ru: "Ручной тормоз (вождение)", def: "Space", newer: true },
+    KeyDef { names: &["right_stick_mouse", "rightstickmouse"], en: "Hold: mouse = right stick", fr: "Maintenir : souris = stick droit", ru: "Удерживать: мышь = правый стик", def: "Alt", newer: true },
+];
+
+/// Names that cannot be captured with the keyboard but that the port understands.
+const KEY_SPECIAL: [&str; 21] = [
+    "CapsLock", "LShift", "RShift", "LCtrl", "RCtrl", "LAlt", "RAlt", "Mouse3", "Mouse4", "Mouse5",
+    "Num0", "Num1", "Num2", "Num3", "Num4", "Num5", "Num6", "Num7", "Num8", "Num9", "None",
+];
+
+/// `Key` name as the ports write it in controls.ini (None: key the ports cannot use).
+fn key_name_for_ini(key: egui::Key) -> Option<String> {
+    let dbg = format!("{key:?}");
+    let name: &str = match dbg.as_str() {
+        "ArrowUp" => "Up",
+        "ArrowDown" => "Down",
+        "ArrowLeft" => "Left",
+        "ArrowRight" => "Right",
+        "Escape" => "Esc",
+        "Backtick" => "Grave",
+        "OpenBracket" => "LBracket",
+        "CloseBracket" => "RBracket",
+        "Plus" => "Equals",
+        s if s.len() == 4 && s.starts_with("Num") && s.as_bytes()[3].is_ascii_digit() => {
+            return Some(s[3..].to_string());
+        }
+        s => s,
+    };
+    const NAMED: [&str; 26] = [
+        "Up", "Down", "Left", "Right", "Esc", "Grave", "LBracket", "RBracket", "Equals", "Tab", "Enter",
+        "Space", "Backspace", "Insert", "Delete", "Home", "End", "PageUp", "PageDown", "Minus", "Comma",
+        "Period", "Slash", "Semicolon", "Backslash", "Quote",
+    ];
+    let single = name.len() == 1 && name.as_bytes()[0].is_ascii_alphanumeric();
+    let function = name.starts_with('F') && name[1..].parse::<u32>().map_or(false, |n| (1..=12).contains(&n));
+    if single || function || NAMED.contains(&name) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+/// Next key or mouse button pressed (modifier keys alone count too). Updates `prev`.
+fn capture_input(ctx: &egui::Context, prev: &mut egui::Modifiers) -> Option<String> {
+    let found = ctx.input(|i| {
+        for ev in &i.events {
+            match ev {
+                egui::Event::Key { key, pressed: true, repeat: false, .. } => {
+                    if let Some(n) = key_name_for_ini(*key) {
+                        return Some(n);
+                    }
+                }
+                egui::Event::PointerButton { button, pressed: true, .. } => match button {
+                    egui::PointerButton::Middle => return Some("Mouse3".to_string()),
+                    egui::PointerButton::Extra1 => return Some("Mouse4".to_string()),
+                    egui::PointerButton::Extra2 => return Some("Mouse5".to_string()),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        let m = i.modifiers;
+        if m.shift && !prev.shift {
+            return Some("Shift".to_string());
+        }
+        if m.ctrl && !prev.ctrl {
+            return Some("Ctrl".to_string());
+        }
+        if m.alt && !prev.alt {
+            return Some("Alt".to_string());
+        }
+        None
+    });
+    *prev = ctx.input(|i| i.modifiers);
+    found
+}
+
+/// `key = value` lines of an ini text, keys in lower case (`;` and `#` start a comment).
+fn ini_parse(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in text.trim_start_matches('\u{FEFF}').lines() {
+        let code = line.split(|c: char| c == ';' || c == '#').next().unwrap_or("");
+        if let Some((k, v)) = code.split_once('=') {
+            let k = k.trim().to_ascii_lowercase();
+            if !k.is_empty() {
+                map.insert(k, v.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
+fn ini_get(map: &HashMap<String, String>, names: &[&str]) -> Option<String> {
+    names.iter().find_map(|n| map.get(*n).cloned())
+}
+
+/// Rewrites `text` with the given `(main name, aliases, value)` updates, keeping every other line
+/// and comment. Alias lines of an updated key are dropped; missing keys are appended.
+fn ini_merge(text: &str, updates: &[(&str, &[&str], String)]) -> String {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out: Vec<String> = Vec::new();
+    let mut done = vec![false; updates.len()];
+    for line in text.trim_start_matches('\u{FEFF}').lines() {
+        let code = line.split(|c: char| c == ';' || c == '#').next().unwrap_or("");
+        let mut replaced = false;
+        if let Some((k, _)) = code.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            for (i, (primary, aliases, value)) in updates.iter().enumerate() {
+                let is_primary = key == *primary;
+                let is_alias = aliases.iter().any(|a| key == *a);
+                if is_primary || is_alias {
+                    replaced = true;
+                    if is_primary && !done[i] {
+                        // An empty value removes the line (the port falls back to its own default).
+                        if !value.is_empty() {
+                            out.push(format!("{primary} = {value}"));
+                        }
+                        done[i] = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if !replaced {
+            out.push(line.to_string());
+        }
+    }
+    let mut missing: Vec<String> = Vec::new();
+    for (i, (primary, _, value)) in updates.iter().enumerate() {
+        if !done[i] && !value.is_empty() {
+            missing.push(format!("{primary} = {value}"));
+        }
+    }
+    if !missing.is_empty() {
+        if out.last().map_or(false, |l| !l.trim().is_empty()) {
+            out.push(String::new());
+        }
+        out.push("; Written by Iresus Launcher".to_string());
+        out.extend(missing);
+    }
+    let mut s = out.join(eol);
+    s.push_str(eol);
+    s
+}
+
+const NO_ALIASES: &[&str] = &[];
+const SENS_ALIASES: &[&str] = &["mouse_sensitivity"];
+
+fn ini_flag(v: Option<&String>) -> Option<bool> {
+    v.map(|s| {
+        let s = s.trim().to_ascii_lowercase();
+        !(s == "0" || s == "false" || s == "off" || s == "no" || s.is_empty())
+    })
 }
 
 #[derive(Clone)]
@@ -902,7 +1670,7 @@ struct SysInfo {
 }
 
 fn fmt_gb(bytes: u64) -> String {
-    format!("{} GB", (bytes as f64 / 1_073_741_824.0).round() as u64)
+    format!("{} {}", (bytes as f64 / 1_073_741_824.0).round() as u64, tr("GB", "Go", "ГБ"))
 }
 
 fn detect_sysinfo() -> SysInfo {
@@ -916,10 +1684,28 @@ Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11
   if ($m -is [byte[]]) { $m = [BitConverter]::ToUInt64($m, 0) }
   if ($m) { $reg[$_.DriverDesc] = [uint64]$m }
 }
+$smi = @{}
+try {
+  & nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null | ForEach-Object {
+    $p = $_ -split ','
+    if ($p.Count -ge 2) { $smi[$p[0].Trim()] = [uint64]$p[1].Trim() * 1MB }
+  }
+} catch {}
 Get-CimInstance Win32_VideoController | ForEach-Object {
-  $v = $reg[$_.Name]
-  if (-not $v) { $v = $_.AdapterRAM }
-  "GPU|$($_.Name)|$v"
+  $n = $_.Name
+  $v = $smi[$n]
+  if (-not $v) { $v = $reg[$n] }
+  if (-not $v) {
+    foreach ($k in $reg.Keys) {
+      if ($k -and ($n -like "*$k*" -or $k -like "*$n*")) { $v = $reg[$k]; break }
+    }
+  }
+  if (-not $v) {
+    # AdapterRAM is a 32-bit number: it tops out at 4 GB, so it is not the real size
+    $v = $_.AdapterRAM
+    if ($v -ge 4286578688) { $v = 0 }
+  }
+  "GPU|$n|$v"
 }
 "RAM|$((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory)"
 "#;
@@ -1098,8 +1884,8 @@ fn draw_vendor_icons(
     x
 }
 
-fn draw_badge(painter: &egui::Painter, p: &Palette, right: f32, cy: f32, stable: bool, under: Color32) {
-    let (label, color) = if stable { ("Stable", p.mint) } else { ("Unstable", AMBER) };
+/// One rounded tag; returns its width so that another tag can be placed to its left.
+fn draw_tag(painter: &egui::Painter, label: &str, color: Color32, right: f32, cy: f32, under: Color32) -> f32 {
     let galley = painter.layout_no_wrap(label.to_string(), FontId::proportional(11.0), color);
     let bw = galley.size().x + 14.0;
     let bh = 17.0;
@@ -1112,10 +1898,21 @@ fn draw_badge(painter: &egui::Painter, p: &Palette, right: f32, cy: f32, stable:
         galley,
         color,
     );
+    bw
 }
 
-const LAUNCHER_VERSION: &str = "1.1.0";
-const LAUNCHER_REPO: &str = "https://github.com/impatient13/Iresus-Launcher";
+/// Stable / Unstable tag, plus an "RT" (ray tracing) tag to its left when the port has it.
+fn draw_badge(painter: &egui::Painter, p: &Palette, right: f32, cy: f32, stable: bool, rt: bool, under: Color32) {
+    let (label, color) = if stable { (tr("Stable", "Stable", "Стабильно"), p.mint) } else { (tr("Unstable", "Instable", "Нестабильно"), AMBER) };
+    let w = draw_tag(painter, label, color, right, cy, under);
+    if rt {
+        draw_tag(painter, "RT", p.accent, right - w - 4.0, cy, under);
+    }
+}
+
+const LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Where the launcher looks for its own new versions (editable in the settings, About card).
+const LAUNCHER_REPO_DEFAULT: &str = "https://github.com/impatient13/Iresus-Launcher";
 const GAME_EXE_SHA256: &str = "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993";
 const WIN_W: f32 = 1280.0;
 const WIN_H: f32 = 720.0;
@@ -3032,7 +3829,7 @@ struct App {
     pending: Option<(PathBuf, PathBuf, PathBuf)>,
     update_prompt: Option<String>,
     error_dialog: Option<(String, String)>,
-    ver_rx: Option<Receiver<Option<(String, String)>>>,
+    ver_rx: Option<Receiver<Result<Option<(String, String)>, String>>>,
     ver_msg: String,
     ver_manual: bool,
     launcher_update: Option<(String, String)>,
@@ -3051,6 +3848,38 @@ struct App {
 
     exe_state: ExeState,
     exe_checked: Instant,
+
+    // Victory Bogdy: PowerShell 7 check, FSR SDK / shader preparation job
+    prep_rx: Option<Receiver<PrepMsg>>,
+    prep_launch_after: bool,
+    victory_run_key: Option<String>,
+    victory_ver: String,
+    victory_prepared: bool,
+    pwsh_found: Option<bool>,
+    pwsh_rx: Option<Receiver<bool>>,
+
+    // Pipeline cache card
+    cache_stats: Option<(PathBuf, u64, u64)>,
+    cache_rx: Option<Receiver<(PathBuf, u64, u64)>>,
+    cache_confirm: bool,
+
+    // Settings autosave
+    saved_json: String,
+    save_check: Instant,
+
+    // Keys tab
+    keys_port: Option<usize>,
+    keys_path: Option<PathBuf>,
+    keys_vals: Vec<String>,
+    keys_sens: f32,
+    keys_invert: bool,
+    keys_wheel: bool,
+    keys_center: Option<bool>,
+    keys_kbdrive: Option<bool>,
+    keys_msg: String,
+    capture: Option<(usize, bool)>,
+    capture_done_at: Instant,
+    prev_mods: egui::Modifiers,
 }
 
 impl App {
@@ -3088,12 +3917,21 @@ impl App {
             });
         }
 
+        let (ptx, prx) = channel();
+        {
+            let c = ctx.clone();
+            thread::spawn(move || {
+                let _ = ptx.send(find_pwsh().is_some());
+                c.request_repaint();
+            });
+        }
+
         let mut app = Self {
             cfg: load_config(),
             ports: default_ports(),
             icons,
             child: None,
-            status: "Ready".into(),
+            status: tr("Ready", "Prêt", "Готово").into(),
             status_ok: true,
             sys: None,
             sys_rx: Some(rx),
@@ -3131,9 +3969,36 @@ impl App {
             news_fetched_at: Instant::now(),
             exe_state: ExeState::Unset,
             exe_checked: Instant::now() - Duration::from_secs(10),
+            prep_rx: None,
+            prep_launch_after: false,
+            victory_run_key: None,
+            victory_ver: String::new(),
+            victory_prepared: false,
+            pwsh_found: None,
+            pwsh_rx: Some(prx),
+            cache_stats: None,
+            cache_rx: None,
+            cache_confirm: false,
+            saved_json: String::new(),
+            save_check: Instant::now(),
+            keys_port: None,
+            keys_path: None,
+            keys_vals: Vec::new(),
+            keys_sens: 1.0,
+            keys_invert: false,
+            keys_wheel: false,
+            keys_center: None,
+            keys_kbdrive: None,
+            keys_msg: String::new(),
+            capture: None,
+            capture_done_at: Instant::now(),
+            prev_mods: egui::Modifiers::default(),
         };
         app.start_news_fetch(&ctx);
-        app.start_version_check(&ctx, false);
+        if app.cfg.check_updates {
+            app.start_version_check(&ctx, false);
+        }
+        app.autosave();
         app
     }
 
@@ -3155,9 +4020,16 @@ impl App {
         match &mut self.child {
             Some(c) => match c.try_wait() {
                 Ok(None) => true,
-                _ => {
+                other => {
+                    let ok = matches!(&other, Ok(Some(s)) if s.success());
                     self.child = None;
-                    self.status = "Game closed".into();
+                    // Victory: a clean first run means shaders and pipelines are prepared for this version and mode.
+                    if let Some(key) = self.victory_run_key.take() {
+                        if ok {
+                            marker_add(&victory_prep_path(), &key);
+                        }
+                    }
+                    self.status = tr("Game closed", "Jeu fermé", "Игра закрыта").into();
                     self.status_ok = true;
                     false
                 }
@@ -3173,22 +4045,34 @@ impl App {
             .unwrap_or("")
     }
 
-    /// CNF/larp: the game folder the user picked, if it holds game_scarlett_master.exe.
-    fn cnf_game_dir(&self) -> Option<PathBuf> {
-        let raw = self.cfg.port_dirs.get(self.cfg.selected_port)?;
-        if raw.trim().is_empty() {
-            return None;
+    /// larp ports: the game folder to give to larp (`game-dir.txt`).
+    /// The folder field and the exe field are two settings:
+    /// - both set: the folder is used;
+    /// - folder only: it must contain game_scarlett_master.exe;
+    /// - exe only: the folder of the exe is used.
+    fn larp_game_dir(&self) -> Option<PathBuf> {
+        let i = self.cfg.selected_port;
+        let dir_raw = self.cfg.port_dirs.get(i).map(|s| s.trim()).unwrap_or("");
+        let exe_raw = self.cfg.port_exes.get(i).map(|s| s.trim()).unwrap_or("");
+        let dir = if dir_raw.is_empty() { None } else { Some(resolve_path(dir_raw)).filter(|d| d.is_dir()) };
+        let exe = if exe_raw.is_empty() { None } else { Some(resolve_path(exe_raw)).filter(|e| e.is_file()) };
+        match (dir, exe) {
+            (Some(d), Some(_)) => Some(d),
+            (Some(d), None) => {
+                if d.join("game_scarlett_master.exe").is_file() { Some(d) } else { None }
+            }
+            (None, Some(e)) => e.parent().map(|p| p.to_path_buf()),
+            (None, None) => None,
         }
-        let dir = resolve_path(raw);
-        if dir.join("game_scarlett_master.exe").is_file() { Some(dir) } else { None }
     }
 
     fn compute_exe_state(&self) -> ExeState {
-        if self.is_cnf_selected() {
-            let raw = self.cfg.port_dirs.get(self.cfg.selected_port).map(|s| s.as_str()).unwrap_or("");
-            return if raw.trim().is_empty() {
+        if self.is_larp_selected() || self.is_victory_selected() {
+            let i = self.cfg.selected_port;
+            let empty = |v: &Vec<String>| v.get(i).map_or(true, |s| s.trim().is_empty());
+            return if empty(&self.cfg.port_exes) && empty(&self.cfg.port_dirs) {
                 ExeState::Unset
-            } else if self.cnf_game_dir().is_some() {
+            } else if self.larp_game_dir().is_some() {
                 ExeState::Ready
             } else {
                 ExeState::Missing
@@ -3224,18 +4108,32 @@ impl App {
             .unwrap_or("")
     }
 
-    fn is_cnf_selected(&self) -> bool {
-        self.ports.get(self.cfg.selected_port).map_or(false, |e| e.cnf)
+    fn is_larp_selected(&self) -> bool {
+        self.larp_info().is_some()
+    }
+
+    fn larp_info(&self) -> Option<LarpInfo> {
+        self.ports.get(self.cfg.selected_port).and_then(|e| e.larp)
+    }
+
+    fn cnf_slug(&self) -> &'static str {
+        self.larp_info().map_or("larp", |i| i.slug)
     }
 
     fn cnf_repo_url(&self) -> String {
         let u = self.active_repo().trim();
-        if u.is_empty() { CNF_REPO.to_string() } else { u.to_string() }
+        if !u.is_empty() {
+            return u.to_string();
+        }
+        default_repos().get(self.cfg.selected_port).cloned().unwrap_or_default()
     }
 
     /// GPU vendor whose CNF build is used: the manual choice, else the detected GPU
     /// (a dedicated NVIDIA card wins over an AMD iGPU on laptops).
     fn cnf_vendor(&self) -> Vendor {
+        if let Some(v) = self.larp_info().and_then(|i| i.fixed) {
+            return v;
+        }
         match self.cfg.cnf_vendor {
             1 => Vendor::Nvidia,
             2 => Vendor::Amd,
@@ -3279,15 +4177,651 @@ impl App {
         }
     }
 
+    fn is_victory_selected(&self) -> bool {
+        self.ports.get(self.cfg.selected_port).map_or(false, |e| e.victory)
+    }
+
+    /// The larp-amd fork is older than CNF/larp: it lacks a few of the newer controls.
+    fn is_amd_fork(&self) -> bool {
+        self.is_larp_selected() && self.cnf_slug() == "iceboerg"
+    }
+
+    fn launcher_repo(&self) -> String {
+        let u = self.cfg.launcher_repo.trim();
+        if u.is_empty() { LAUNCHER_REPO_DEFAULT.to_string() } else { u.to_string() }
+    }
+
+    /// "tag|zip name" of the installed build of the selected download port.
+    fn installed_tag(&self) -> Option<String> {
+        if self.is_victory_selected() {
+            read_victory_tag()
+        } else {
+            read_cnf_tag(self.cnf_slug(), self.cnf_vendor())
+        }
+    }
+
+    /// Shader / pipeline cache folder of the selected port (None: the port has none we know of).
+    fn cache_dir(&self) -> Option<PathBuf> {
+        if self.is_victory_selected() {
+            std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("VIctoryBogdy").join("cache"))
+        } else if self.is_larp_selected() {
+            Some(cnf_root(self.cnf_slug(), self.cnf_vendor()).join("cache"))
+        } else {
+            None
+        }
+    }
+
+    /// controls.ini of the selected port (None: the port has no key settings).
+    fn controls_path(&self) -> Option<PathBuf> {
+        if self.is_victory_selected() {
+            Some(victory_root().join("controls.ini"))
+        } else if self.is_larp_selected() {
+            Some(cnf_root(self.cnf_slug(), self.cnf_vendor()).join("controls.ini"))
+        } else {
+            None
+        }
+    }
+
+    /// Writes the settings file as soon as something changed (no need to quit the launcher).
+    fn autosave(&mut self) {
+        if let Ok(s) = serde_json::to_string_pretty(&self.cfg) {
+            if s != self.saved_json && write_atomic(&config_path(), s.as_bytes()).is_ok() {
+                self.saved_json = s;
+            }
+        }
+    }
+
+    fn refresh_cache_stats(&mut self, ctx: &egui::Context) {
+        let Some(dir) = self.cache_dir() else { return };
+        if self.cache_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let c = ctx.clone();
+        thread::spawn(move || {
+            let (bytes, files) = dir_stats(&dir);
+            let _ = tx.send((dir, bytes, files));
+            c.request_repaint();
+        });
+        self.cache_rx = Some(rx);
+    }
+
+    fn victory_state(&self) -> (String, bool) {
+        let ver = victory_version();
+        let prepared = !ver.is_empty() && marker_has(&victory_prep_path(), &victory_prep_key(self.cfg.victory_mode));
+        (ver, prepared)
+    }
+
+    // ───────────── Victory Bogdy ─────────────
+
+    fn launch_victory(&mut self, ctx: &egui::Context) {
+        if self.larp_game_dir().is_none() {
+            self.status = tr("Select your game folder", "Choisis le dossier du jeu", "Выберите папку с игрой").into();
+            self.status_ok = false;
+            self.cfg.settings_tab = 0;
+            self.show_settings = true;
+            return;
+        }
+        let tables = self.cfg.victory_tables.trim().to_string();
+        if tables.is_empty() || !resolve_path(&tables).is_file() {
+            self.status = tr("Select your BCPack tables file", "Choisis ton fichier de tables BCPack", "Выберите файл таблиц BCPack").into();
+            self.status_ok = false;
+            self.cfg.settings_tab = 0;
+            self.show_settings = true;
+            return;
+        }
+        if find_pwsh().is_none() {
+            self.status = tr("PowerShell 7 is required", "PowerShell 7 est requis", "Нужен PowerShell 7").into();
+            self.status_ok = false;
+            self.error_dialog = Some((
+                tr("PowerShell 7 not found", "PowerShell 7 introuvable", "PowerShell 7 не найден").to_string(),
+                tr(
+                    "Victory Bogdy runs through PowerShell 7 (pwsh), not the old Windows PowerShell.\nInstall it with:  winget install --id Microsoft.PowerShell\nthen start the launcher again.",
+                    "Victory Bogdy fonctionne avec PowerShell 7 (pwsh), pas avec l'ancien Windows PowerShell.\nInstalle-le avec :  winget install --id Microsoft.PowerShell\npuis relance le launcher.",
+                    "Victory Bogdy работает через PowerShell 7 (pwsh), а не через старый Windows PowerShell.\nУстановите его командой:  winget install --id Microsoft.PowerShell\nи снова запустите лаунчер.",
+                )
+                .to_string(),
+            ));
+            return;
+        }
+        if !victory_installed() {
+            self.start_repo_download(ctx, true);
+            return;
+        }
+        let url = self.cnf_repo_url();
+        let (tx, rx) = channel();
+        let c = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(fetch_victory_latest(&url));
+            c.request_repaint();
+        });
+        self.cnf_check_rx = Some(rx);
+        self.status = tr("Checking for updates…", "Recherche de mises à jour…", "Проверка обновлений…").into();
+        self.status_ok = true;
+    }
+
+    /// After the update check: installs the AMD FSR SDK once per version, then starts the game.
+    fn begin_victory(&mut self, ctx: &egui::Context) {
+        let ver = victory_version();
+        let script = victory_root().join("scripts").join("INSTALL_AMD_FSR.ps1");
+        if script.is_file() && !marker_has(&victory_fsr_path(), &ver) {
+            self.start_victory_job(ctx, vec![VStep::Fsr], true);
+        } else {
+            self.spawn_victory(ctx);
+        }
+    }
+
+    fn start_victory_job(&mut self, ctx: &egui::Context, steps: Vec<VStep>, launch_after: bool) {
+        if self.prep_rx.is_some() {
+            return;
+        }
+        let Some(pwsh) = find_pwsh() else {
+            self.status = tr("PowerShell 7 is required", "PowerShell 7 est requis", "Нужен PowerShell 7").into();
+            self.status_ok = false;
+            return;
+        };
+        let Some(game_dir) = self.larp_game_dir() else {
+            self.status = tr("Select your game folder", "Choisis le dossier du jeu", "Выберите папку с игрой").into();
+            self.status_ok = false;
+            self.cfg.settings_tab = 0;
+            self.show_settings = true;
+            return;
+        };
+        let job = VictoryJob {
+            root: victory_root(),
+            pwsh,
+            game_dir,
+            tables: resolve_path(self.cfg.victory_tables.trim()),
+            steps,
+            version: victory_version(),
+            mode: self.cfg.victory_mode,
+        };
+        let (tx, rx) = channel();
+        let c = ctx.clone();
+        thread::spawn(move || {
+            let r = run_victory_job(&job, &tx);
+            let _ = tx.send(PrepMsg::Done(r));
+            c.request_repaint();
+        });
+        self.prep_rx = Some(rx);
+        self.prep_launch_after = launch_after;
+        self.repo_msg = tr("Starting…", "Démarrage…", "Запуск…").into();
+        self.status = tr("Preparing… (see the console window)", "Préparation… (voir la fenêtre console)", "Подготовка… (см. окно консоли)").into();
+        self.status_ok = true;
+    }
+
+    fn poll_prep(&mut self, ctx: &egui::Context) {
+        let mut done = None;
+        if let Some(rx) = &self.prep_rx {
+            while let Ok(m) = rx.try_recv() {
+                match m {
+                    PrepMsg::Progress(s) => self.repo_msg = s,
+                    PrepMsg::Done(r) => done = Some(r),
+                }
+            }
+        }
+        let Some(result) = done else { return };
+        self.prep_rx = None;
+        let launch_after = std::mem::take(&mut self.prep_launch_after);
+        match result {
+            Ok(()) => {
+                self.repo_msg = tr("Done", "Terminé", "Готово").into();
+                self.status = tr("Ready", "Prêt", "Готово").into();
+                self.status_ok = true;
+                if launch_after {
+                    self.spawn_victory(ctx);
+                }
+            }
+            Err(e) => {
+                self.repo_msg = e.clone();
+                self.status = tr("Preparation failed", "Échec de la préparation", "Ошибка подготовки").into();
+                self.status_ok = false;
+                self.error_dialog = Some((tr("Preparation failed", "Échec de la préparation", "Ошибка подготовки").to_string(), e));
+            }
+        }
+    }
+
+    fn spawn_victory(&mut self, ctx: &egui::Context) {
+        let Some(game_dir) = self.larp_game_dir() else {
+            self.status = tr("Select your game folder", "Choisis le dossier du jeu", "Выберите папку с игрой").into();
+            self.status_ok = false;
+            self.cfg.settings_tab = 0;
+            self.show_settings = true;
+            return;
+        };
+        let root = victory_root();
+        let mode = self.cfg.victory_mode.min(2);
+        let wrapper = root.join(VICTORY_SCRIPTS[mode as usize]);
+        let ps1 = root.join("scripts").join("PLAY_AMD.ps1");
+        let mut cmd = if wrapper.is_file() {
+            Command::new(&wrapper)
+        } else if mode == 0 && ps1.is_file() {
+            let Some(pwsh) = find_pwsh() else {
+                self.status = tr("PowerShell 7 is required", "PowerShell 7 est requis", "Нужен PowerShell 7").into();
+                self.status_ok = false;
+                return;
+            };
+            let mut c = Command::new(pwsh);
+            c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&ps1);
+            c
+        } else {
+            self.status = tr("Start script missing, press Update in settings", "Script de lancement manquant, clique sur Mettre à jour dans les réglages", "Скрипт запуска не найден, нажмите «Обновить» в настройках").into();
+            self.status_ok = false;
+            self.cfg.settings_tab = 0;
+            self.show_settings = true;
+            return;
+        };
+        cmd.current_dir(&root)
+            .env("VICTORY_GAME_DIR", &game_dir)
+            .env("VICTORY_BCPACK_TABLES", resolve_path(self.cfg.victory_tables.trim()))
+            .args(self.cfg.extra_args.split_whitespace());
+        save_config(&self.cfg);
+        // The console stays visible on purpose: the first start prepares shaders and pipelines
+        // there (once per version and mode), and any error of the scripts shows up in it.
+        match cmd.spawn() {
+            Ok(child) => {
+                self.child = Some(child);
+                self.victory_run_key = Some(format!("{}|{}", victory_version(), VICTORY_MODES[mode as usize]));
+                let (_, prepared) = self.victory_state();
+                self.status = if prepared {
+                    tr("Game running", "Jeu en cours", "Игра запущена").into()
+                } else {
+                    tr(
+                        "First start: shaders are prepared once (can take several minutes)",
+                        "Premier lancement : les shaders sont préparés une seule fois (plusieurs minutes possibles)",
+                        "Первый запуск: шейдеры готовятся один раз (может занять несколько минут)",
+                    )
+                    .into()
+                };
+                self.status_ok = true;
+                if self.cfg.close_on_launch {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Err(e) => {
+                self.status = tr("Could not start", "Lancement impossible", "Не удалось запустить").into();
+                self.status_ok = false;
+                self.error_dialog = Some((tr("Could not start Victory Bogdy", "Impossible de lancer Victory Bogdy", "Не удалось запустить Victory Bogdy").to_string(), e.to_string()));
+            }
+        }
+    }
+
+    // ───────────── settings cards ─────────────
+
+    fn victory_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, title: &str) {
+        let installed = victory_installed();
+        let busy = self.prep_rx.is_some();
+        let (ver, prepared) = (self.victory_ver.clone(), self.victory_prepared);
+        let pwsh = self.pwsh_found;
+        let mode_name = [
+            tr("standard", "standard", "стандарт"),
+            tr("Series S + FSR", "Series S + FSR", "Series S + FSR"),
+            "1440p",
+        ][(self.cfg.victory_mode as usize).min(2)];
+        let (mut want_prep, mut want_fsr) = (false, false);
+        card(ui, p, &format!("{title} · {}", tr("setup", "installation", "настройка")), |ui| {
+            let w = ui.available_width();
+            small_label(ui, p, tr("BCPack tables file (VICTORY_BCPACK_TABLES)", "Fichier de tables BCPack (VICTORY_BCPACK_TABLES)", "Файл таблиц BCPack (VICTORY_BCPACK_TABLES)"));
+            if path_row(ui, p, w, &mut self.cfg.victory_tables, tr("Select your BCPack tables file", "Choisis ton fichier de tables BCPack", "Выберите файл таблиц BCPack")) {
+                if let Some(path) = rfd::FileDialog::new().set_directory(base_dir()).pick_file() {
+                    self.cfg.victory_tables = make_relative(path);
+                }
+            }
+            let t = self.cfg.victory_tables.trim();
+            if !t.is_empty() && !resolve_path(t).is_file() {
+                ui.label(RichText::new(tr("This file does not exist", "Ce fichier n'existe pas", "Этот файл не существует")).color(Color32::from_rgb(255, 120, 110)));
+            }
+            small_label(ui, p, tr("Start mode", "Mode de lancement", "Режим запуска"));
+            if let Some(i) = segmented(
+                ui, p, "victory_mode",
+                &[tr("Standard", "Standard", "Стандарт"), "Series S + FSR", "1440p"],
+                self.cfg.victory_mode as usize, w, 30.0,
+            ) {
+                self.cfg.victory_mode = i as u8;
+            }
+            match pwsh {
+                Some(true) => small_label(ui, p, "PowerShell 7: OK"),
+                Some(false) => {
+                    ui.label(
+                        RichText::new(tr(
+                            "PowerShell 7 not found: winget install --id Microsoft.PowerShell",
+                            "PowerShell 7 introuvable : winget install --id Microsoft.PowerShell",
+                            "PowerShell 7 не найден: winget install --id Microsoft.PowerShell",
+                        ))
+                        .color(Color32::from_rgb(255, 120, 110)),
+                    );
+                }
+                None => small_label(ui, p, tr("Checking PowerShell 7…", "Vérification de PowerShell 7…", "Проверка PowerShell 7…")),
+            }
+            let line = if !installed {
+                tr("Not downloaded yet: press Download above.", "Pas encore téléchargé : clique sur Télécharger plus haut.", "Ещё не скачано: нажмите «Скачать» выше.").to_string()
+            } else if prepared {
+                tr(
+                    "Shaders and pipelines already prepared for {v} ({m}): they are not rebuilt at the next starts.",
+                    "Shaders et pipelines déjà préparés pour {v} ({m}) : ils ne sont pas refaits aux prochains lancements.",
+                    "Шейдеры и пайплайны для {v} ({m}) уже подготовлены: при следующих запусках они не пересобираются.",
+                )
+                .replace("{v}", &ver)
+                .replace("{m}", mode_name)
+            } else {
+                tr(
+                    "{v} ({m}) is not prepared yet: the first start does it once (can take several minutes).",
+                    "{v} ({m}) n'est pas encore préparé : le premier lancement le fait une seule fois (plusieurs minutes possibles).",
+                    "{v} ({m}) ещё не подготовлен: первый запуск сделает это один раз (может занять несколько минут).",
+                )
+                .replace("{v}", &ver)
+                .replace("{m}", mode_name)
+            };
+            small_label(ui, p, &line);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(installed && !busy, egui::Button::new(tr("Prepare now", "Préparer maintenant", "Подготовить сейчас"))).clicked() {
+                    want_prep = true;
+                }
+                if ui.add_enabled(installed && !busy, egui::Button::new(tr("Install AMD FSR SDK", "Installer le SDK AMD FSR", "Установить AMD FSR SDK"))).clicked() {
+                    want_fsr = true;
+                }
+            });
+        });
+        if want_prep {
+            self.start_victory_job(ctx, vec![VStep::Prepare], false);
+        }
+        if want_fsr {
+            self.start_victory_job(ctx, vec![VStep::Fsr], false);
+        }
+    }
+
+    fn cache_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, title: &str) {
+        let Some(dir) = self.cache_dir() else { return };
+        let stats = self.cache_stats.clone().filter(|s| s.0 == dir);
+        let (mut refresh, mut open, mut del) = (false, false, false);
+        card(ui, p, &format!("{title} · {}", tr("pipeline cache", "cache des pipelines", "кэш пайплайнов")), |ui| {
+            small_label(ui, p, &dir.display().to_string());
+            let line = match &stats {
+                Some((_, bytes, files)) if *files > 0 => format!("{files} {} · {}", tr("files", "fichiers", "файлов"), fmt_size(*bytes)),
+                Some(_) => tr("Empty: it is built at the first launch.", "Vide : il se construit au premier lancement.", "Пусто: создаётся при первом запуске.").to_string(),
+                None => tr("Reading…", "Lecture…", "Чтение…").to_string(),
+            };
+            ui.label(line);
+            small_label(
+                ui,
+                p,
+                tr(
+                    "Compiled pipelines stay on disk between launches and updates; after an update only the missing ones are compiled. Delete the cache only after a GPU driver change or if the game misbehaves.",
+                    "Les pipelines compilés restent sur le disque entre les lancements et les mises à jour ; après une mise à jour, seuls ceux qui manquent sont compilés. Ne supprime le cache qu'après un changement de pilote GPU ou si le jeu bugue.",
+                    "Скомпилированные пайплайны хранятся на диске между запусками и обновлениями; после обновления компилируются только недостающие. Удаляйте кэш только после смены драйвера GPU или при сбоях игры.",
+                ),
+            );
+            ui.horizontal(|ui| {
+                if ui.button(tr("Refresh", "Actualiser", "Обновить")).clicked() {
+                    refresh = true;
+                }
+                if ui.button(tr("Open folder", "Ouvrir le dossier", "Открыть папку")).clicked() {
+                    open = true;
+                }
+                if ui.button(tr("Delete cache…", "Supprimer le cache…", "Удалить кэш…")).clicked() {
+                    del = true;
+                }
+            });
+        });
+        if refresh {
+            self.cache_stats = None;
+            self.refresh_cache_stats(ctx);
+        }
+        if open {
+            if dir.is_dir() {
+                open_folder(&dir);
+            } else {
+                self.status = tr("The cache folder does not exist yet", "Le dossier du cache n'existe pas encore", "Папка кэша ещё не создана").into();
+                self.status_ok = true;
+            }
+        }
+        if del {
+            self.cache_confirm = true;
+        }
+    }
+
+    // ───────────── keys tab ─────────────
+
+    fn load_keys(&mut self) {
+        self.keys_port = Some(self.cfg.selected_port);
+        self.keys_path = self.controls_path();
+        self.capture = None;
+        self.keys_msg.clear();
+        let Some(path) = self.keys_path.clone() else { return };
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let map = ini_parse(&text);
+        self.keys_vals = KEY_DEFS
+            .iter()
+            .map(|d| ini_get(&map, d.names).unwrap_or_else(|| d.def.to_string()))
+            .collect();
+        self.keys_sens = ini_get(&map, &["sensitivity", "mouse_sensitivity"])
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(1.0)
+            .clamp(0.05, 5.0);
+        self.keys_invert = ini_flag(map.get("invert_y")).unwrap_or(false);
+        self.keys_wheel = ini_flag(map.get("wheel_invert")).unwrap_or(false);
+        self.keys_center = ini_flag(map.get("vehicle_auto_center"));
+        self.keys_kbdrive = ini_flag(map.get("keyboard_driving"));
+    }
+
+    fn write_controls(&mut self, updates: &[(&str, &[&str], String)]) {
+        let Some(path) = self.keys_path.clone() else { return };
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let out = ini_merge(&text, updates);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        self.keys_msg = match write_atomic(&path, out.as_bytes()) {
+            Ok(()) => tr("Saved", "Enregistré", "Сохранено").to_string(),
+            Err(e) => format!("{}: {e}", tr("Could not save", "Enregistrement impossible", "Не удалось сохранить")),
+        };
+    }
+
+    fn write_key(&mut self, i: usize) {
+        let d = &KEY_DEFS[i];
+        let v = self.keys_vals[i].to_ascii_uppercase();
+        self.write_controls(&[(d.names[0], &d.names[1..], v)]);
+    }
+
+    fn keys_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let sel = self.cfg.selected_port;
+        if self.keys_port != Some(sel) || self.keys_path != self.controls_path() {
+            self.load_keys();
+        }
+        let title = self.ports.get(sel).map(|e| e.name.clone()).unwrap_or_default();
+        let Some(path) = self.keys_path.clone() else {
+            card(ui, p, &format!("{title} · {}", tr("keys", "touches", "клавиши")), |ui| {
+                ui.label(tr(
+                    "This port has no key settings in the launcher (it is started as a plain program).",
+                    "Ce port n'a pas de réglage de touches dans le launcher (il est lancé comme un simple programme).",
+                    "У этого порта нет настройки клавиш в лаунчере (он запускается как обычная программа).",
+                ));
+            });
+            return;
+        };
+        let amd_fork = self.is_amd_fork();
+
+        // A key press while a button is waiting for one.
+        if let Some((ci, append)) = self.capture {
+            if let Some(name) = capture_input(&ctx, &mut self.prev_mods) {
+                let old = self.keys_vals[ci].clone();
+                let new = if append && !old.trim().is_empty() && !old.eq_ignore_ascii_case("none") {
+                    if old.split(',').any(|k| k.trim().eq_ignore_ascii_case(&name)) {
+                        old
+                    } else {
+                        format!("{old}, {name}")
+                    }
+                } else {
+                    name
+                };
+                self.keys_vals[ci] = new;
+                self.write_key(ci);
+                self.capture = None;
+                self.capture_done_at = Instant::now();
+            }
+        }
+
+        card(ui, p, &format!("{title} · {}", tr("mouse & driving", "souris et conduite", "мышь и вождение")), |ui| {
+            small_label(ui, p, &path.display().to_string());
+            let w = ui.available_width();
+            ui.horizontal(|ui| {
+                ui.label(tr("Mouse sensitivity", "Sensibilité de la souris", "Чувствительность мыши"));
+                let mut s = self.keys_sens;
+                if ui.add(egui::DragValue::new(&mut s).range(0.05..=5.0).speed(0.01).fixed_decimals(2)).changed() {
+                    self.keys_sens = s;
+                    self.write_controls(&[("sensitivity", SENS_ALIASES, format!("{s:.2}"))]);
+                }
+            });
+            if ui.checkbox(&mut self.keys_invert, tr("Invert vertical look", "Inverser le regard vertical", "Инвертировать взгляд по вертикали")).changed() {
+                let v = if self.keys_invert { "1" } else { "0" };
+                self.write_controls(&[("invert_y", NO_ALIASES, v.to_string())]);
+            }
+            if ui.checkbox(&mut self.keys_wheel, tr("Invert mouse wheel", "Inverser la molette", "Инвертировать колесо мыши")).changed() {
+                let v = if self.keys_wheel { "1" } else { "0" };
+                self.write_controls(&[("wheel_invert", NO_ALIASES, v.to_string())]);
+            }
+            let tri = [tr("Port default", "Défaut du port", "По умолчанию"), tr("On", "Activé", "Вкл"), tr("Off", "Désactivé", "Выкл")];
+            let idx = |v: Option<bool>| match v {
+                None => 0,
+                Some(true) => 1,
+                Some(false) => 2,
+            };
+            let from_idx = |i: usize| match i {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            };
+            let to_val = |v: Option<bool>| match v {
+                None => String::new(),
+                Some(true) => "1".to_string(),
+                Some(false) => "0".to_string(),
+            };
+            small_label(ui, p, tr("Vehicle camera auto-center", "Recentrage auto de la caméra en véhicule", "Автоцентрирование камеры в машине"));
+            if let Some(i) = segmented(ui, p, "keys_center", &tri, idx(self.keys_center), w, 28.0) {
+                self.keys_center = from_idx(i);
+                self.write_controls(&[("vehicle_auto_center", NO_ALIASES, to_val(self.keys_center))]);
+            }
+            if !amd_fork {
+                small_label(ui, p, tr("Drive with the keyboard", "Conduire au clavier", "Управление машиной с клавиатуры"));
+                if let Some(i) = segmented(ui, p, "keys_kbdrive", &tri, idx(self.keys_kbdrive), w, 28.0) {
+                    self.keys_kbdrive = from_idx(i);
+                    self.write_controls(&[("keyboard_driving", NO_ALIASES, to_val(self.keys_kbdrive))]);
+                }
+            }
+        });
+
+        card(ui, p, &format!("{title} · {}", tr("keyboard", "clavier", "клавиатура")), |ui| {
+            if self.capture.is_some() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr(
+                        "Press the new key (or mouse button 3/4/5)…",
+                        "Appuie sur la nouvelle touche (ou bouton souris 3/4/5)…",
+                        "Нажмите новую клавишу (или кнопку мыши 3/4/5)…",
+                    )).color(p.accent));
+                    if ui.button(tr("Cancel", "Annuler", "Отмена")).clicked() {
+                        self.capture = None;
+                        self.capture_done_at = Instant::now();
+                    }
+                });
+            } else {
+                small_label(ui, p, tr(
+                    "Click a key, then press the new one. + adds a second key, × restores the default.",
+                    "Clique sur une touche, puis appuie sur la nouvelle. + ajoute une 2e touche, × remet la valeur par défaut.",
+                    "Нажмите на клавишу, затем на новую. + добавляет вторую, × возвращает по умолчанию.",
+                ));
+            }
+            for (i, d) in KEY_DEFS.iter().enumerate() {
+                if d.newer && amd_fork {
+                    continue;
+                }
+                let is_cap = self.capture.map_or(false, |(ci, _)| ci == i);
+                let mut new_val: Option<String> = None;
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(vec2(200.0, 24.0), egui::Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(RichText::new(tr(d.en, d.fr, d.ru)).size(12.5));
+                    });
+                    let txt = if is_cap {
+                        "…".to_string()
+                    } else {
+                        self.keys_vals[i].clone()
+                    };
+                    let edge = if is_cap { p.accent } else { p.line };
+                    let btn = egui::Button::new(RichText::new(txt).monospace().size(12.0)).stroke(Stroke::new(1.0_f32, edge));
+                    if ui.add_sized(vec2(128.0, 24.0), btn).clicked() && self.capture_done_at.elapsed() > Duration::from_millis(250) {
+                        self.capture = Some((i, false));
+                        self.prev_mods = ui.ctx().input(|inp| inp.modifiers);
+                    }
+                    if ui
+                        .add_sized(vec2(24.0, 24.0), egui::Button::new("+"))
+                        .on_hover_text(tr("Add a second key", "Ajouter une 2e touche", "Добавить вторую клавишу"))
+                        .clicked()
+                        && self.capture_done_at.elapsed() > Duration::from_millis(250)
+                    {
+                        self.capture = Some((i, true));
+                        self.prev_mods = ui.ctx().input(|inp| inp.modifiers);
+                    }
+                    egui::ComboBox::from_id_salt(("key_more", i))
+                        .selected_text("…")
+                        .width(30.0)
+                        .show_ui(ui, |ui| {
+                            for n in KEY_SPECIAL.iter() {
+                                if ui.selectable_label(false, *n).clicked() {
+                                    new_val = Some((*n).to_string());
+                                }
+                            }
+                        });
+                    if ui
+                        .add_sized(vec2(24.0, 24.0), egui::Button::new("×"))
+                        .on_hover_text(tr("Default", "Valeur par défaut", "По умолчанию"))
+                        .clicked()
+                    {
+                        new_val = Some(d.def.to_string());
+                    }
+                });
+                if let Some(v) = new_val {
+                    self.keys_vals[i] = v;
+                    self.write_key(i);
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button(tr("Reset all keys", "Réinitialiser toutes les touches", "Сбросить все клавиши")).clicked() {
+                    let mut ups: Vec<(&str, &[&str], String)> = Vec::new();
+                    for (i, d) in KEY_DEFS.iter().enumerate() {
+                        if d.newer && amd_fork {
+                            continue;
+                        }
+                        self.keys_vals[i] = d.def.to_string();
+                        ups.push((d.names[0], &d.names[1..], d.def.to_ascii_uppercase()));
+                    }
+                    self.write_controls(&ups);
+                }
+                if ui.button(tr("Open folder", "Ouvrir le dossier", "Открыть папку")).clicked() {
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                        open_folder(dir);
+                    }
+                }
+                ui.label(RichText::new(self.keys_msg.clone()).color(p.muted));
+            });
+            small_label(ui, p, tr(
+                "Saved at once to controls.ini of this port. Restart the game to apply.",
+                "Enregistré tout de suite dans le controls.ini de ce port. Relance le jeu pour appliquer.",
+                "Сохраняется сразу в controls.ini этого порта. Перезапустите игру для применения.",
+            ));
+        });
+    }
+
     fn launch_cnf(&mut self, ctx: &egui::Context) {
-        if self.cnf_game_dir().is_none() {
-            self.status = "Select your game folder".into();
+        if self.larp_game_dir().is_none() {
+            self.status = tr("Select your game folder", "Choisis le dossier du jeu", "Выберите папку с игрой").into();
             self.status_ok = false;
             self.show_settings = true;
             return;
         }
         let v = self.cnf_vendor();
-        if !cnf_installed(v) {
+        if !cnf_installed(self.cnf_slug(), v) {
             self.start_repo_download(ctx, true);
             return;
         }
@@ -3299,31 +4833,31 @@ impl App {
             c.request_repaint();
         });
         self.cnf_check_rx = Some(rx);
-        self.status = "Checking for updates…".into();
+        self.status = tr("Checking for updates…", "Recherche de mises à jour…", "Проверка обновлений…").into();
         self.status_ok = true;
     }
 
     fn spawn_cnf(&mut self, ctx: &egui::Context) {
         let v = self.cnf_vendor();
-        let root = cnf_root(v);
-        let Some(game_dir) = self.cnf_game_dir() else {
-            self.status = "Select your game folder".into();
+        let root = cnf_root(self.cnf_slug(), v);
+        let Some(game_dir) = self.larp_game_dir() else {
+            self.status = tr("Select your game folder", "Choisis le dossier du jeu", "Выберите папку с игрой").into();
             self.status_ok = false;
             self.show_settings = true;
             return;
         };
         let script = root.join(self.cnf_script_name(v));
         if !script.is_file() {
-            self.status = "CNF files missing, press Update in settings".into();
+            self.status = tr("CNF files missing, press Update in settings", "Fichiers du port manquants, clique sur Mettre à jour dans les réglages", "Файлы порта не найдены, нажмите «Обновить» в настройках").into();
             self.status_ok = false;
             self.show_settings = true;
             return;
         }
         // Same thing configure.cmd does: tell larp where the game is.
         if let Err(e) = std::fs::write(root.join("game-dir.txt"), game_dir.to_string_lossy().as_bytes()) {
-            self.status = "Cannot write game-dir.txt".into();
+            self.status = tr("Cannot write game-dir.txt", "Impossible d'écrire game-dir.txt", "Не удаётся записать game-dir.txt").into();
             self.status_ok = false;
-            self.error_dialog = Some(("Cannot write game-dir.txt".to_string(), e.to_string()));
+            self.error_dialog = Some((tr("Cannot write game-dir.txt", "Impossible d'écrire game-dir.txt", "Не удаётся записать game-dir.txt").to_string(), e.to_string()));
             return;
         }
         save_config(&self.cfg);
@@ -3348,25 +4882,25 @@ impl App {
         match cmd.spawn() {
             Ok(child) => {
                 self.child = Some(child);
-                self.status = "Game running".into();
+                self.status = tr("Game running", "Jeu en cours", "Игра запущена").into();
                 self.status_ok = true;
                 if self.cfg.close_on_launch {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
             Err(e) => {
-                self.status = "Could not start".into();
+                self.status = tr("Could not start", "Lancement impossible", "Не удалось запустить").into();
                 self.status_ok = false;
-                self.error_dialog = Some(("Could not start CNF/larp".to_string(), e.to_string()));
+                self.error_dialog = Some((tr("Could not start CNF/larp", "Impossible de lancer le jeu", "Не удалось запустить игру").to_string(), e.to_string()));
             }
         }
     }
 
     /// NVIDIA only, once: raises the driver's shader heap (needs admin, so Windows asks).
     fn run_nv_profile(&mut self) {
-        let exe = cnf_root(Vendor::Nvidia).join("bin").join("larp.exe");
+        let exe = cnf_root(self.cnf_slug(), Vendor::Nvidia).join("bin").join("larp.exe");
         if !exe.is_file() {
-            self.status = "Download the NVIDIA build first".into();
+            self.status = tr("Download the NVIDIA build first", "Télécharge d'abord la version NVIDIA", "Сначала скачайте версию для NVIDIA").into();
             self.status_ok = false;
             return;
         }
@@ -3382,11 +4916,11 @@ impl App {
         hide_window(&mut cmd);
         match cmd.spawn() {
             Ok(_) => {
-                self.status = format!("Accept the admin prompt (shader heap {mb} MB)");
+                self.status = tr("Accept the admin prompt (shader heap {mb} MB)", "Accepte la demande admin (shader heap {mb} Mo)", "Подтвердите запрос администратора (shader heap {mb} МБ)").replace("{mb}", &mb.to_string());
                 self.status_ok = true;
             }
             Err(_) => {
-                self.status = "Could not run nv-profile".into();
+                self.status = tr("Could not run nv-profile", "Impossible de lancer nv-profile", "Не удалось запустить nv-profile").into();
                 self.status_ok = false;
             }
         }
@@ -3394,16 +4928,18 @@ impl App {
 
     fn start_repo_download(&mut self, ctx: &egui::Context, then_launch: bool) {
         if self.repo_rx.is_some() {
-            self.status = "Downloading…".into();
+            self.status = tr("Downloading…", "Téléchargement…", "Загрузка…").into();
             self.status_ok = true;
             return;
         }
-        let cnf = self.is_cnf_selected();
+        let cnf = self.is_larp_selected();
+        let victory = self.is_victory_selected();
+        let slug = self.cnf_slug();
         let vendor = self.cnf_vendor();
-        let url = if cnf { self.cnf_repo_url() } else { self.active_repo().trim().to_string() };
+        let url = if cnf || victory { self.cnf_repo_url() } else { self.active_repo().trim().to_string() };
         if parse_github(&url).is_none() {
-            self.repo_msg = "Not a GitHub link (https://github.com/owner/repo)".into();
-            self.status = "Bad GitHub link".into();
+            self.repo_msg = tr("Not a GitHub link (https://github.com/owner/repo)", "Ce n'est pas un lien GitHub (https://github.com/owner/repo)", "Это не ссылка GitHub (https://github.com/owner/repo)").into();
+            self.status = tr("Bad GitHub link", "Lien GitHub invalide", "Неверная ссылка GitHub").into();
             self.status_ok = false;
             self.show_settings = true;
             return;
@@ -3411,14 +4947,20 @@ impl App {
         let (tx, rx) = channel();
         let c = ctx.clone();
         thread::spawn(move || {
-            let r = if cnf { download_cnf(&url, vendor, &tx) } else { download_repo(&url, &tx) };
+            let r = if victory {
+                download_victory(&url, &tx)
+            } else if cnf {
+                download_cnf(&url, slug, vendor, &tx)
+            } else {
+                download_repo(&url, &tx)
+            };
             let _ = tx.send(RepoMsg::Done(r));
             c.request_repaint();
         });
         self.repo_rx = Some(rx);
         self.repo_launch_after = then_launch;
-        self.repo_msg = "Starting…".into();
-        self.status = "Downloading…".into();
+        self.repo_msg = tr("Starting…", "Démarrage…", "Запуск…").into();
+        self.status = tr("Downloading…", "Téléchargement…", "Загрузка…").into();
         self.status_ok = true;
     }
 
@@ -3437,29 +4979,36 @@ impl App {
         let launch_after = std::mem::take(&mut self.repo_launch_after);
         match result {
             Ok(root) => {
-                if self.is_cnf_selected() && root.join("bin").join("larp.exe").is_file() {
-                    self.repo_msg = "Downloaded".into();
-                    self.status = "CNF/larp ready".into();
+                if self.is_victory_selected() && root.join("victory-amd.exe").is_file() {
+                    self.repo_msg = tr("Downloaded", "Téléchargé", "Скачано").into();
+                    self.status = tr("Victory Bogdy ready", "Port prêt", "Порт готов").into();
+                    self.status_ok = true;
+                    if launch_after {
+                        self.begin_victory(ctx);
+                    }
+                } else if self.is_larp_selected() && root.join("bin").join("larp.exe").is_file() {
+                    self.repo_msg = tr("Downloaded", "Téléchargé", "Скачано").into();
+                    self.status = tr("CNF/larp ready", "Port prêt", "Порт готов").into();
                     self.status_ok = true;
                     if launch_after {
                         self.spawn_cnf(ctx);
                     }
                 } else if repo_script(&root).is_some() {
-                    self.repo_msg = "Downloaded".into();
-                    self.status = "Repository ready".into();
+                    self.repo_msg = tr("Downloaded", "Téléchargé", "Скачано").into();
+                    self.status = tr("Repository ready", "Dépôt prêt", "Репозиторий готов").into();
                     self.status_ok = true;
                     if launch_after {
                         self.launch(ctx);
                     }
                 } else {
-                    self.repo_msg = "Downloaded, but no scripts/play*.ps1 in it".into();
-                    self.status = "No play script in the repository".into();
+                    self.repo_msg = tr("Downloaded, but no scripts/play*.ps1 in it", "Téléchargé, mais pas de scripts/play*.ps1 dedans", "Скачано, но scripts/play*.ps1 не найден").into();
+                    self.status = tr("No play script in the repository", "Aucun script de lancement dans le dépôt", "В репозитории нет скрипта запуска").into();
                     self.status_ok = false;
                 }
             }
             Err(e) => {
                 self.repo_msg = e;
-                self.status = "Download failed".into();
+                self.status = tr("Download failed", "Échec du téléchargement", "Ошибка загрузки").into();
                 self.status_ok = false;
             }
         }
@@ -3467,7 +5016,7 @@ impl App {
 
     fn launch_from_repo(&mut self, ctx: &egui::Context, repo: &str) {
         let Some(root) = repo_root(repo) else {
-            self.status = "Bad GitHub link".into();
+            self.status = tr("Bad GitHub link", "Lien GitHub invalide", "Неверная ссылка GitHub").into();
             self.status_ok = false;
             self.show_settings = true;
             return;
@@ -3480,7 +5029,7 @@ impl App {
         let raw = self.active_exe().to_string();
         let exe = resolve_path(&raw);
         if raw.trim().is_empty() || !exe.is_file() {
-            self.status = "Select game_scarlett_master.exe".into();
+            self.status = tr("Select game_scarlett_master.exe", "Choisis game_scarlett_master.exe", "Выберите game_scarlett_master.exe").into();
             self.status_ok = false;
             self.show_settings = true;
             return;
@@ -3494,7 +5043,7 @@ impl App {
         });
         self.check_rx = Some(rx);
         self.pending = Some((script, root, exe));
-        self.status = "Checking for updates…".into();
+        self.status = tr("Checking for updates…", "Recherche de mises à jour…", "Проверка обновлений…").into();
         self.status_ok = true;
     }
 
@@ -3508,12 +5057,16 @@ impl App {
         });
         self.hash_rx = Some(rx);
         self.pending = Some((script, root, exe));
-        self.status = "Verifying the game file…".into();
+        self.status = tr("Verifying the game file…", "Vérification du fichier du jeu…", "Проверка файла игры…").into();
         self.status_ok = true;
     }
 
     fn continue_launch(&mut self, ctx: &egui::Context) {
-        if self.is_cnf_selected() {
+        if self.is_victory_selected() {
+            self.begin_victory(ctx);
+            return;
+        }
+        if self.is_larp_selected() {
             self.spawn_cnf(ctx);
             return;
         }
@@ -3534,20 +5087,21 @@ impl App {
         match cmd.spawn() {
             Ok(child) => {
                 self.child = Some(child);
-                self.status = "Game running".into();
+                self.status = tr("Game running", "Jeu en cours", "Игра запущена").into();
                 self.status_ok = true;
                 if self.cfg.close_on_launch {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
             Err(_) => {
-                self.status = "Could not start".into();
+                self.status = tr("Could not start", "Lancement impossible", "Не удалось запустить").into();
                 self.status_ok = false;
             }
         }
     }
 
     fn poll_launch(&mut self, ctx: &egui::Context) {
+        self.poll_prep(ctx);
         let mut cnf_latest = None;
         if let Some(rx) = &self.cnf_check_rx {
             if let Ok(r) = rx.try_recv() {
@@ -3556,14 +5110,14 @@ impl App {
         }
         if let Some(latest) = cnf_latest {
             self.cnf_check_rx = None;
-            let installed = read_cnf_tag(self.cnf_vendor());
+            let installed = self.installed_tag();
             match (latest, installed) {
                 (Some(l), Some(i)) if l != i => {
                     self.update_prompt = Some(l);
-                    self.status = "New version available".into();
+                    self.status = tr("New version available", "Nouvelle version disponible", "Доступна новая версия").into();
                     self.status_ok = true;
                 }
-                _ => self.spawn_cnf(ctx),
+                _ => self.continue_launch(ctx),
             }
         }
 
@@ -3581,7 +5135,7 @@ impl App {
             match (remote, installed) {
                 (Some(r), Some(i)) if !r.eq_ignore_ascii_case(&i) => {
                     self.update_prompt = Some(r);
-                    self.status = "New version available".into();
+                    self.status = tr("New version available", "Nouvelle version disponible", "Доступна новая версия").into();
                     self.status_ok = true;
                 }
                 _ => self.continue_launch(ctx),
@@ -3602,25 +5156,33 @@ impl App {
                     if h.eq_ignore_ascii_case(GAME_EXE_SHA256) {
                         self.spawn_script(ctx, &script, &root, &exe);
                     } else {
-                        self.status = "Wrong game file (SHA-256 mismatch)".into();
+                        self.status = tr("Wrong game file (SHA-256 mismatch)", "Mauvais fichier de jeu (SHA-256 différent)", "Неверный файл игры (SHA-256 не совпадает)").into();
                         self.status_ok = false;
                         self.error_dialog = Some((
-                            "Wrong game file".to_string(),
+                            tr("Wrong game file", "Mauvais fichier de jeu", "Неверный файл игры").to_string(),
                             format!(
-                                "This file is not the genuine game executable: the SHA-256 values do not match.\n\n{}\n\nExpected:\n{}\n\nFound:\n{}\n\nThe game was not started.",
+                                "{}\n\n{}\n\n{}\n{}\n\n{}\n{}\n\n{}",
+                                tr(
+                                    "This file is not the genuine game executable: the SHA-256 values do not match.",
+                                    "Ce fichier n'est pas l'exécutable officiel du jeu : les SHA-256 ne correspondent pas.",
+                                    "Этот файл не является оригинальным exe игры: значения SHA-256 не совпадают."
+                                ),
                                 exe.display(),
+                                tr("Expected:", "Attendu :", "Ожидается:"),
                                 GAME_EXE_SHA256,
-                                h
+                                tr("Found:", "Trouvé :", "Найдено:"),
+                                h,
+                                tr("The game was not started.", "Le jeu n'a pas été lancé.", "Игра не была запущена.")
                             ),
                         ));
                     }
                 }
                 (Err(e), _) => {
-                    self.status = "Could not verify the game file".into();
+                    self.status = tr("Could not verify the game file", "Impossible de vérifier le fichier du jeu", "Не удалось проверить файл игры").into();
                     self.status_ok = false;
                     self.error_dialog = Some((
-                        "Could not verify the game file".to_string(),
-                        format!("{e}\n\nThe game was not started."),
+                        tr("Could not verify the game file", "Impossible de vérifier le fichier du jeu", "Не удалось проверить файл игры").to_string(),
+                        format!("{e}\n\n{}", tr("The game was not started.", "Le jeu n'a pas été lancé.", "Игра не была запущена.")),
                     ));
                 }
                 _ => {}
@@ -3635,20 +5197,20 @@ impl App {
         }
         if let Some(r) = vr {
             self.ver_rx = None;
+            // The result is always written in the settings (About), not only after a manual check.
             match r {
-                Some((tag, url)) if is_newer(&tag, LAUNCHER_VERSION) => {
-                    self.ver_msg = format!("New version {tag} available");
+                Ok(Some((tag, url))) if is_newer(&tag, LAUNCHER_VERSION) => {
+                    self.ver_msg = tr("New version {tag} available", "Nouvelle version {tag} disponible", "Доступна новая версия {tag}").replace("{tag}", &tag);
                     self.launcher_update = Some((tag, url));
                 }
-                Some(_) => {
-                    if self.ver_manual {
-                        self.ver_msg = format!("You are up to date (v{LAUNCHER_VERSION})");
-                    }
+                Ok(Some(_)) => {
+                    self.ver_msg = tr("You are up to date (v{v})", "Tu es à jour (v{v})", "У вас последняя версия (v{v})").replace("{v}", LAUNCHER_VERSION);
                 }
-                None => {
-                    if self.ver_manual {
-                        self.ver_msg = "Could not reach GitHub".into();
-                    }
+                Ok(None) => {
+                    self.ver_msg = tr("No release published yet", "Aucune version publiée pour l'instant", "Релизов пока нет").into();
+                }
+                Err(e) => {
+                    self.ver_msg = e;
                 }
             }
             self.ver_manual = false;
@@ -3656,10 +5218,9 @@ impl App {
     }
 
     fn start_version_check(&mut self, ctx: &egui::Context, manual: bool) {
-        if LAUNCHER_REPO.is_empty() {
-            if manual {
-                self.ver_msg = "No update source configured".into();
-            }
+        let repo = self.launcher_repo();
+        if parse_github(&repo).is_none() {
+            self.ver_msg = tr("The update source is not a GitHub link", "La source de mise à jour n'est pas un lien GitHub", "Источник обновлений — не ссылка GitHub").into();
             return;
         }
         if self.ver_rx.is_some() {
@@ -3668,34 +5229,32 @@ impl App {
         let (tx, rx) = channel();
         let c = ctx.clone();
         thread::spawn(move || {
-            let _ = tx.send(fetch_latest_release(LAUNCHER_REPO));
+            let _ = tx.send(fetch_latest_release(&repo));
             c.request_repaint();
         });
         self.ver_rx = Some(rx);
         self.ver_manual = manual;
-        if manual {
-            self.ver_msg = "Checking…".into();
-        }
+        self.ver_msg = tr("Checking…", "Vérification…", "Проверка…").into();
     }
 
     fn show_dialogs(&mut self, ctx: &egui::Context) {
         let (mut install, mut keep, mut close_err, mut open_new, mut later) = (false, false, false, false, false);
         if self.update_prompt.is_some() {
             let name = self.ports.get(self.cfg.selected_port).map(|p| p.name.clone()).unwrap_or_default();
-            egui::Window::new("Update available")
+            egui::Window::new(tr("Update available", "Mise à jour disponible", "Доступно обновление"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
                 .show(ctx, |ui| {
                     ui.set_max_width(380.0);
-                    ui.label(format!("A new version of {name} is available on GitHub."));
-                    ui.label("Install it now, or stay on the version you have?");
+                    ui.label(tr("A new version of {name} is available on GitHub.", "Une nouvelle version de {name} est disponible sur GitHub.", "Новая версия {name} доступна на GitHub.").replace("{name}", &name));
+                    ui.label(tr("Install it now, or stay on the version you have?", "L'installer maintenant, ou garder la version actuelle ?", "Установить сейчас или остаться на текущей версии?"));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Install new version").clicked() {
+                        if ui.button(tr("Install new version", "Installer la nouvelle version", "Установить новую версию")).clicked() {
                             install = true;
                         }
-                        if ui.button("Keep current version").clicked() {
+                        if ui.button(tr("Keep current version", "Garder la version actuelle", "Оставить текущую версию")).clicked() {
                             keep = true;
                         }
                     });
@@ -3716,22 +5275,66 @@ impl App {
                 });
         }
         if let Some((tag, _)) = self.launcher_update.clone() {
-            egui::Window::new("Iresus Launcher update")
+            egui::Window::new(tr("Iresus Launcher update", "Mise à jour d'Iresus Launcher", "Обновление Iresus Launcher"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.label(format!("Version {tag} is available (you have v{LAUNCHER_VERSION})."));
+                    ui.label(tr("Version {tag} is available (you have v{v}).", "La version {tag} est disponible (tu as la v{v}).", "Доступна версия {tag} (у вас v{v}).").replace("{tag}", &tag).replace("{v}", LAUNCHER_VERSION));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Open download page").clicked() {
+                        if ui.button(tr("Open download page", "Ouvrir la page de téléchargement", "Открыть страницу загрузки")).clicked() {
                             open_new = true;
                         }
-                        if ui.button("Later").clicked() {
+                        if ui.button(tr("Later", "Plus tard", "Позже")).clicked() {
                             later = true;
                         }
                     });
                 });
+        }
+        let mut cache_yes = false;
+        if self.cache_confirm {
+            egui::Window::new(tr("Delete the pipeline cache?", "Supprimer le cache des pipelines ?", "Удалить кэш пайплайнов?"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(400.0);
+                    ui.label(tr(
+                        "The next launch has to compile everything again, which can take a long time.",
+                        "Le prochain lancement devra tout recompiler, ce qui peut être long.",
+                        "При следующем запуске всё придётся компилировать заново, это может занять много времени.",
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(tr("Delete", "Supprimer", "Удалить")).clicked() {
+                            cache_yes = true;
+                        }
+                        if ui.button(tr("Cancel", "Annuler", "Отмена")).clicked() {
+                            self.cache_confirm = false;
+                        }
+                    });
+                });
+        }
+        if cache_yes {
+            self.cache_confirm = false;
+            if let Some(dir) = self.cache_dir() {
+                match std::fs::remove_dir_all(&dir) {
+                    Ok(()) => {
+                        if self.is_victory_selected() {
+                            let _ = std::fs::remove_file(victory_prep_path());
+                        }
+                        self.status = tr("Cache deleted", "Cache supprimé", "Кэш удалён").into();
+                        self.status_ok = true;
+                    }
+                    Err(e) => {
+                        self.status = format!("{}: {e}", tr("Could not delete the cache", "Impossible de supprimer le cache", "Не удалось удалить кэш"));
+                        self.status_ok = false;
+                    }
+                }
+                self.cache_stats = None;
+                self.refresh_cache_stats(ctx);
+            }
         }
         if install {
             self.update_prompt = None;
@@ -3761,12 +5364,17 @@ impl App {
             || self.hash_rx.is_some()
             || self.update_prompt.is_some()
             || self.repo_rx.is_some()
+            || self.prep_rx.is_some()
         {
-            self.status = "Please wait…".into();
+            self.status = tr("Please wait…", "Patiente…", "Подождите…").into();
             self.status_ok = true;
             return;
         }
-        if self.is_cnf_selected() {
+        if self.is_victory_selected() {
+            self.launch_victory(ctx);
+            return;
+        }
+        if self.is_larp_selected() {
             self.launch_cnf(ctx);
             return;
         }
@@ -3777,14 +5385,14 @@ impl App {
         }
         let raw = self.active_exe().to_string();
         if raw.is_empty() {
-            self.status = "No exe for this port".into();
+            self.status = tr("No exe for this port", "Pas d'exe pour ce port", "Для этого порта не указан exe").into();
             self.status_ok = false;
             self.show_settings = true;
             return;
         }
         let exe = resolve_path(&raw);
         if !exe.is_file() {
-            self.status = "Exe not found".into();
+            self.status = tr("Exe not found", "Exe introuvable", "Exe не найден").into();
             self.status_ok = false;
             self.show_settings = true;
             return;
@@ -3800,14 +5408,14 @@ impl App {
         match Command::new(&exe).args(self.build_args()).current_dir(workdir).spawn() {
             Ok(child) => {
                 self.child = Some(child);
-                self.status = "Game running".into();
+                self.status = tr("Game running", "Jeu en cours", "Игра запущена").into();
                 self.status_ok = true;
                 if self.cfg.close_on_launch {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
             Err(_) => {
-                self.status = "Could not start".into();
+                self.status = tr("Could not start", "Lancement impossible", "Не удалось запустить").into();
                 self.status_ok = false;
             }
         }
@@ -3992,7 +5600,7 @@ impl App {
         let (a, dy) = reveal(t, 0.35);
         let by = 330.0 + dy;
         let play = Rect::from_min_size(o + vec2(HERO_X, by), vec2(150.0, 42.0));
-        let label = if running { "Running" } else { "Play" };
+        let label = if running { tr("Running", "En cours", "Запущено") } else { tr("Play", "Jouer", "Играть") };
         if play_button_hero(ui, pd, play, label, !running, a, t) {
             act.launch = true;
         }
@@ -4002,13 +5610,13 @@ impl App {
         }
         if running {
             let stop = Rect::from_min_size(Pos2::new(gear.right() + 10.0, play.top()), vec2(74.0, 42.0));
-            if glass_button(ui, stop, "stop", "Stop", 14.0, pd.coral, a) {
+            if glass_button(ui, stop, "stop", tr("Stop", "Arrêter", "Стоп"), 14.0, pd.coral, a) {
                 act.stop = true;
             }
         }
 
         let (a, dy) = reveal(t, 0.48);
-        let combo_rect = Rect::from_min_size(o + vec2(HERO_X, 384.0 + dy), vec2(236.0, 34.0));
+        let combo_rect = Rect::from_min_size(o + vec2(HERO_X, 384.0 + dy), vec2(284.0, 34.0));
         let sel_vendors: &[Vendor] = vendors;
         let icons_home = self.mascot.icons_home();
         let combo_pos = ui.allocate_new_ui(UiBuilder::new().max_rect(combo_rect), |ui| {
@@ -4140,7 +5748,7 @@ impl App {
 
         let (a, dy) = reveal(t, 0.82);
         let rect = Rect::from_min_size(o + vec2(HERO_X, 510.0 + dy), vec2(470.0, 170.0));
-        section_label(&painter, rect.left_top() - vec2(0.0, 22.0), "LATEST NEWS", a);
+        section_label(&painter, rect.left_top() - vec2(0.0, 22.0), tr("LATEST NEWS", "DERNIÈRES NEWS", "ПОСЛЕДНИЕ НОВОСТИ"), a);
 
         let id = ui.id().with("news_card");
         let resp = ui.interact(rect, id, egui::Sense::click());
@@ -4211,14 +5819,14 @@ impl App {
                 painter.text(
                     rect.center() - vec2(0.0, 10.0),
                     Align2::CENTER_CENTER,
-                    "Couldn't reach portwatch-vi.xyz",
+                    tr("Couldn't reach portwatch-vi.xyz", "portwatch-vi.xyz injoignable", "portwatch-vi.xyz недоступен"),
                     FontId::proportional(14.0),
                     Color32::WHITE.gamma_multiply(a),
                 );
                 painter.text(
                     rect.center() + vec2(0.0, 12.0),
                     Align2::CENTER_CENTER,
-                    "Click to retry",
+                    tr("Click to retry", "Clique pour réessayer", "Нажмите, чтобы повторить"),
                     FontId::proportional(12.0),
                     pd.muted.gamma_multiply(a),
                 );
@@ -4230,7 +5838,7 @@ impl App {
 
         let (a, dy) = reveal(t, 0.95);
         let rect = Rect::from_min_size(o + vec2(HERO_X + 494.0, 510.0 + dy), vec2(330.0, 170.0));
-        section_label(&painter, rect.left_top() - vec2(0.0, 22.0), "SYSTEM", a);
+        section_label(&painter, rect.left_top() - vec2(0.0, 22.0), tr("SYSTEM", "SYSTÈME", "СИСТЕМА"), a);
         glass_card(&painter, rect, 0.0, a, pd.accent_edge);
 
         let x = rect.left() + 18.0;
@@ -4250,16 +5858,17 @@ impl App {
         let white = Color32::WHITE;
         let mut y = rect.top() + 16.0;
         if let Some(e) = self.ports.get(self.cfg.selected_port) {
-            let kind = if e.stable { "Stable" } else { "Unstable" };
-            y += row(y, "BUILD", &format!("{} · {kind}", e.name), white);
+            let kind = if e.stable { tr("Stable", "Stable", "Стабильно") } else { tr("Unstable", "Instable", "Нестабильно") };
+            let rt = if e.rt { " · RT" } else { "" };
+            y += row(y, tr("BUILD", "VERSION", "СБОРКА"), &format!("{} · {kind}{rt}", e.name), white);
         }
         match &self.sys {
             None => {
-                y += row(y, "GPU", "Detecting…", pd.muted);
+                y += row(y, "GPU", tr("Detecting…", "Détection…", "Определение…"), pd.muted);
             }
             Some(info) => {
                 if info.gpus.is_empty() {
-                    y += row(y, "GPU", "not detected", white);
+                    y += row(y, "GPU", tr("not detected", "non détecté", "не найдено"), white);
                 }
                 for g in info.gpus.iter().take(2) {
                     let v = match g.vram {
@@ -4268,14 +5877,14 @@ impl App {
                     };
                     y += row(y, "GPU", &v, white);
                 }
-                let ram = info.ram.map(fmt_gb).unwrap_or_else(|| "unknown".to_string());
+                let ram = info.ram.map(fmt_gb).unwrap_or_else(|| tr("unknown", "inconnu", "неизвестно").to_string());
                 y += row(y, "RAM", &ram, white);
             }
         }
         let (txt, col) = match self.exe_state {
-            ExeState::Ready => ("Ready", pd.mint),
-            ExeState::Unset => ("Not set — open settings", pd.coral),
-            ExeState::Missing => ("File not found", pd.coral),
+            ExeState::Ready => (tr("Ready", "Prêt", "Готово"), pd.mint),
+            ExeState::Unset => (tr("Not set — open settings", "Non défini — ouvre les réglages", "Не задано — откройте настройки"), pd.coral),
+            ExeState::Missing => (tr("File not found", "Fichier introuvable", "Файл не найден"), pd.coral),
         };
         row(y, "EXE", txt, col);
 
@@ -4293,10 +5902,20 @@ impl App {
         let mut want_dl = false;
         let mut want_ver = false;
         let mut want_nv = false;
-        let sel_is_cnf = self.is_cnf_selected();
+        let sel_is_cnf = self.is_larp_selected();
+        let sel_is_victory = self.is_victory_selected();
+        let sel_folder_port = sel_is_cnf || sel_is_victory;
+        {
+            let want = self.cache_dir();
+            if want.is_some() && self.cache_rx.is_none() && self.cache_stats.as_ref().map(|s| &s.0) != want.as_ref() {
+                self.refresh_cache_stats(ctx);
+            }
+        }
         let cnf_v = self.cnf_vendor();
+        let cnf_slug = self.cnf_slug();
+        let cnf_fixed = self.larp_info().map_or(false, |i| i.fixed.is_some());
         let cnf_gpu_note = match &self.sys {
-            None => "Detecting your GPU…".to_string(),
+            None => tr("Detecting your GPU…", "Détection du GPU…", "Определение GPU…").to_string(),
             Some(info) => info
                 .gpus
                 .iter()
@@ -4304,7 +5923,7 @@ impl App {
                 .collect::<Vec<_>>()
                 .join(" + "),
         };
-        egui::Window::new("Settings")
+        egui::Window::new(tr("Settings", "Réglages", "Настройки"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -4320,41 +5939,36 @@ impl App {
                         let sel = self.cfg.selected_port;
                         let title = self.ports.get(sel).map(|e| e.name.clone()).unwrap_or_default();
 
-                        card(ui, p, &format!("{title} · files"), |ui| {
+                        let tab_w = ui.available_width();
+                        if let Some(i) = segmented(
+                            ui, p, "settings_tab",
+                            &[tr("General", "Général", "Основное"), tr("Keys", "Touches", "Клавиши")],
+                            self.cfg.settings_tab as usize, tab_w, 32.0,
+                        ) {
+                            self.cfg.settings_tab = i as u8;
+                        }
+                        if self.cfg.settings_tab == 1 {
+                            self.keys_tab(ui, p);
+                            return;
+                        }
+
+                        card(ui, p, &format!("{title} · {}", tr("files", "fichiers", "файлы")), |ui| {
                             let full_w = ui.available_width();
                             let has_repo = !self.cfg.port_repos[sel].trim().is_empty();
                             let hint_exe = if has_repo {
-                                "Select game_scarlett_master.exe (your own dump)"
+                                tr("Select game_scarlett_master.exe (your own dump)", "Choisis game_scarlett_master.exe (ton propre dump)", "Выберите game_scarlett_master.exe (ваш собственный дамп)")
                             } else {
-                                "Select the executable for this port"
+                                tr("Select the executable for this port", "Choisis l'exécutable de ce port", "Выберите исполняемый файл порта")
                             };
-                            let hint_dir = "Select the game directory for this port";
-                            if sel_is_cnf {
-                                small_label(ui, p, "Game folder (the one with game_scarlett_master.exe, the .rpf files and data)");
-                                if path_row(
-                                    ui,
-                                    p,
-                                    full_w,
-                                    &mut self.cfg.port_dirs[sel],
-                                    "Select your unpacked game folder",
-                                ) {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .set_directory(base_dir())
-                                        .pick_folder()
-                                    {
-                                        self.cfg.port_dirs[sel] = make_relative(path);
-                                    }
-                                }
-                                let raw = self.cfg.port_dirs[sel].trim();
-                                if !raw.is_empty()
-                                    && !resolve_path(raw).join("game_scarlett_master.exe").is_file()
-                                {
-                                    ui.label(
-                                        RichText::new("game_scarlett_master.exe not found in this folder")
-                                            .color(Color32::from_rgb(255, 120, 110)),
-                                    );
-                                }
-                            } else if path_row(ui, p, full_w, &mut self.cfg.port_exes[sel], hint_exe) {
+                            let hint_dir = if sel_folder_port {
+                                tr("Select your unpacked game folder", "Choisis ton dossier de jeu extrait", "Выберите распакованную папку с игрой")
+                            } else {
+                                tr("Select the game directory for this port", "Choisis le dossier du jeu pour ce port", "Выберите папку игры для этого порта")
+                            };
+                            if sel_folder_port {
+                                small_label(ui, p, tr("Game executable (game_scarlett_master.exe)", "Exécutable du jeu (game_scarlett_master.exe)", "Исполняемый файл игры (game_scarlett_master.exe)"));
+                            }
+                            if path_row(ui, p, full_w, &mut self.cfg.port_exes[sel], hint_exe) {
                                 if let Some(path) = rfd::FileDialog::new()
                                     .add_filter("Executable", &["exe"])
                                     .set_directory(base_dir())
@@ -4363,9 +5977,10 @@ impl App {
                                     self.cfg.port_exes[sel] = make_relative(path);
                                 }
                             }
-                            if !sel_is_cnf
-                                && path_row(ui, p, full_w, &mut self.cfg.port_dirs[sel], hint_dir)
-                            {
+                            if sel_folder_port {
+                                small_label(ui, p, tr("Game folder (the one with the .rpf files and data)", "Dossier du jeu (celui avec les fichiers .rpf et data)", "Папка игры (с файлами .rpf и data)"));
+                            }
+                            if path_row(ui, p, full_w, &mut self.cfg.port_dirs[sel], hint_dir) {
                                 if let Some(path) = rfd::FileDialog::new()
                                     .set_directory(base_dir())
                                     .pick_folder()
@@ -4373,27 +5988,42 @@ impl App {
                                     self.cfg.port_dirs[sel] = make_relative(path);
                                 }
                             }
-                            small_label(ui, p, "GitHub repository (downloaded here, started from its own files)");
+                            if sel_folder_port {
+                                let d = self.cfg.port_dirs[sel].trim();
+                                let e = self.cfg.port_exes[sel].trim();
+                                if !d.is_empty()
+                                    && e.is_empty()
+                                    && !resolve_path(d).join("game_scarlett_master.exe").is_file()
+                                {
+                                    ui.label(
+                                        RichText::new(tr("game_scarlett_master.exe not found in this folder", "game_scarlett_master.exe introuvable dans ce dossier", "game_scarlett_master.exe не найден в этой папке"))
+                                            .color(Color32::from_rgb(255, 120, 110)),
+                                    );
+                                }
+                            }
+                            small_label(ui, p, tr("GitHub repository (downloaded here, started from its own files)", "Dépôt GitHub (téléchargé ici, lancé depuis ses propres fichiers)", "Репозиторий GitHub (скачивается сюда, запускается из своих файлов)"));
                             ui.add_sized(
                                 vec2(full_w, 28.0),
                                 egui::TextEdit::singleline(&mut self.cfg.port_repos[sel])
-                                    .hint_text("https://github.com/owner/repo (empty = use the exe above)")
+                                    .hint_text(tr("https://github.com/owner/repo (empty = use the exe above)", "https://github.com/owner/repo (vide = utiliser l'exe ci-dessus)", "https://github.com/owner/repo (пусто = использовать exe выше)"))
                                     .vertical_align(Align::Center),
                             );
                             let busy = self.repo_rx.is_some();
                             let valid = parse_github(&self.cfg.port_repos[sel]).is_some();
-                            let installed = if sel_is_cnf {
-                                cnf_installed(cnf_v)
+                            let installed = if sel_is_victory {
+                                victory_installed()
+                            } else if sel_is_cnf {
+                                cnf_installed(cnf_slug, cnf_v)
                             } else {
                                 repo_root(&self.cfg.port_repos[sel]).map_or(false, |r| r.is_dir())
                             };
                             ui.horizontal(|ui| {
-                                let label = if installed { "Update" } else { "Download" };
+                                let label = if installed { tr("Update", "Mettre à jour", "Обновить") } else { tr("Download", "Télécharger", "Скачать") };
                                 if ui.add_enabled(!busy && valid, egui::Button::new(label)).clicked() {
                                     want_dl = true;
                                 }
                                 let msg = if self.repo_msg.is_empty() && installed {
-                                    "Downloaded".to_string()
+                                    tr("Downloaded", "Téléchargé", "Скачано").to_string()
                                 } else {
                                     self.repo_msg.clone()
                                 };
@@ -4402,22 +6032,24 @@ impl App {
                         });
 
                         if sel_is_cnf {
-                            card(ui, p, "CNF/larp · build", |ui| {
+                            card(ui, p, &format!("{title} · {}", tr("build", "version", "сборка")), |ui| {
                                 let w = ui.available_width();
-                                small_label(ui, p, "GPU build to download");
-                                if let Some(i) = segmented(
-                                    ui, p, "cnf_vendor",
-                                    &["Auto", "NVIDIA", "AMD"],
-                                    self.cfg.cnf_vendor as usize, w, 30.0,
-                                ) {
-                                    self.cfg.cnf_vendor = i as u8;
+                                if !cnf_fixed {
+                                    small_label(ui, p, tr("GPU build to download", "Version GPU à télécharger", "Сборка GPU для загрузки"));
+                                    if let Some(i) = segmented(
+                                        ui, p, "cnf_vendor",
+                                        &[tr("Auto", "Auto", "Авто"), "NVIDIA", "AMD"],
+                                        self.cfg.cnf_vendor as usize, w, 30.0,
+                                    ) {
+                                        self.cfg.cnf_vendor = i as u8;
+                                    }
                                 }
                                 let using = if cnf_v == Vendor::Nvidia { "NVIDIA" } else { "AMD" };
-                                small_label(ui, p, &format!("Using the {using} build · {cnf_gpu_note}"));
-                                small_label(ui, p, "Profile (VRAM)");
+                                small_label(ui, p, &tr("Using the {using} build · {gpu}", "Version {using} utilisée · {gpu}", "Используется сборка {using} · {gpu}").replace("{using}", using).replace("{gpu}", &cnf_gpu_note));
+                                small_label(ui, p, tr("Profile (VRAM)", "Profil (VRAM)", "Профиль (VRAM)"));
                                 if let Some(i) = segmented(
                                     ui, p, "cnf_console",
-                                    &["Auto", "Series X (16 GB+)", "Series S (8-12 GB)"],
+                                    &[tr("Auto", "Auto", "Авто"), tr("Series X (16 GB+)", "Series X (16 Go+)", "Series X (16 ГБ+)"), tr("Series S (8-12 GB)", "Series S (8-12 Go)", "Series S (8-12 ГБ)")],
                                     self.cfg.cnf_console as usize, w, 30.0,
                                 ) {
                                     self.cfg.cnf_console = i as u8;
@@ -4427,12 +6059,12 @@ impl App {
                                     small_label(
                                         ui,
                                         p,
-                                        "NVIDIA, once: raises the driver shader heap (avoids exit -2005270523).",
+                                        tr("NVIDIA, once: raises the driver shader heap (avoids exit -2005270523).", "NVIDIA, une seule fois : augmente le shader heap du pilote (évite exit -2005270523).", "NVIDIA, один раз: увеличивает shader heap драйвера (избегает exit -2005270523)."),
                                     );
                                     if ui
                                         .add_enabled(
-                                            cnf_installed(Vendor::Nvidia),
-                                            egui::Button::new("Apply NVIDIA shader heap fix (admin)"),
+                                            cnf_installed(cnf_slug, Vendor::Nvidia),
+                                            egui::Button::new(tr("Apply NVIDIA shader heap fix (admin)", "Appliquer le correctif shader heap NVIDIA (admin)", "Применить исправление shader heap NVIDIA (админ)")),
                                         )
                                         .clicked()
                                     {
@@ -4442,8 +6074,13 @@ impl App {
                             });
                         }
 
-                        card(ui, p, "Display", |ui| {
-                            small_label(ui, p, "Mode");
+                        if sel_is_victory {
+                            self.victory_card(ui, ctx, p, &title);
+                        }
+                        self.cache_card(ui, ctx, p, &title);
+
+                        card(ui, p, tr("Display", "Affichage", "Экран"), |ui| {
+                            small_label(ui, p, tr("Mode", "Mode", "Режим"));
                             let mode_idx = match self.cfg.mode {
                                 Mode::Fullscreen => 0,
                                 Mode::Borderless => 1,
@@ -4452,12 +6089,12 @@ impl App {
                             let w = ui.available_width();
                             if let Some(i) = segmented(
                                 ui, p, "mode",
-                                &["Fullscreen", "Borderless", "Windowed"],
+                                &[tr("Fullscreen", "Plein écran", "Полный экран"), tr("Borderless", "Sans bordure", "Без рамки"), tr("Windowed", "Fenêtré", "Окно")],
                                 mode_idx, w, 32.0,
                             ) {
                                 self.cfg.mode = [Mode::Fullscreen, Mode::Borderless, Mode::Windowed][i];
                             }
-                            small_label(ui, p, "Resolution");
+                            small_label(ui, p, tr("Resolution", "Résolution", "Разрешение"));
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::DragValue::new(&mut self.cfg.width)
@@ -4475,48 +6112,64 @@ impl App {
                             });
                         });
 
-                        card(ui, p, "Launch", |ui| {
-                            small_label(ui, p, "Launch arguments");
+                        card(ui, p, tr("Launch", "Lancement", "Запуск"), |ui| {
+                            small_label(ui, p, tr("Launch arguments", "Arguments de lancement", "Аргументы запуска"));
                             let w = ui.available_width();
                             ui.add_sized(
                                 vec2(w, 28.0),
                                 egui::TextEdit::singleline(&mut self.cfg.extra_args)
                                     .font(egui::TextStyle::Monospace)
-                                    .hint_text("Optional")
+                                    .hint_text(tr("Optional", "Facultatif", "Необязательно"))
                                     .vertical_align(Align::Center),
                             );
-                            ui.checkbox(&mut self.cfg.close_on_launch, "Close launcher when the game starts");
+                            ui.checkbox(&mut self.cfg.close_on_launch, tr("Close launcher when the game starts", "Fermer le launcher au lancement du jeu", "Закрывать лаунчер при запуске игры"));
                         });
 
-                        card(ui, p, "Appearance", |ui| {
+                        card(ui, p, tr("Appearance", "Apparence", "Оформление"), |ui| {
                             let theme_idx = match self.cfg.theme {
                                 ThemeChoice::System => 0,
                                 ThemeChoice::Light => 1,
                                 ThemeChoice::Dark => 2,
                             };
                             let w = ui.available_width();
-                            if let Some(i) = segmented(ui, p, "theme", &["System", "Light", "Dark"], theme_idx, w, 30.0) {
+                            if let Some(i) = segmented(ui, p, "theme", &[tr("System", "Système", "Система"), tr("Light", "Clair", "Светлая"), tr("Dark", "Sombre", "Тёмная")], theme_idx, w, 30.0) {
                                 self.cfg.theme = [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark][i];
                             }
                             ui.add_space(4.0);
-                            if ui.checkbox(&mut self.cfg.show_mascot, "Show the little character").changed() {
+                            small_label(ui, p, tr("Language", "Langue", "Язык"));
+                            let lang_idx = match self.cfg.lang {
+                                Lang::En => 0,
+                                Lang::Fr => 1,
+                                Lang::Ru => 2,
+                            };
+                            if let Some(i) = segmented(ui, p, "lang", &["English", "Français", "Русский"], lang_idx, w, 30.0) {
+                                self.cfg.lang = [Lang::En, Lang::Fr, Lang::Ru][i];
+                                set_lang(self.cfg.lang);
+                                save_config(&self.cfg);
+                            }
+                            ui.add_space(4.0);
+                            if ui.checkbox(&mut self.cfg.show_mascot, tr("Show the little character", "Afficher le petit personnage", "Показывать маленького персонажа")).changed() {
                                 save_config(&self.cfg);
                             }
                         });
 
-                        card(ui, p, "About", |ui| {
+                        card(ui, p, tr("About", "À propos", "О программе"), |ui| {
                             ui.label(format!("Iresus Launcher v{LAUNCHER_VERSION}"));
-                            ui.horizontal(|ui| {
-                                let can = !LAUNCHER_REPO.is_empty() && self.ver_rx.is_none();
-                                if ui.add_enabled(can, egui::Button::new("Check for updates")).clicked() {
+                            small_label(ui, p, tr("Update source (GitHub repository)", "Source des mises à jour (dépôt GitHub)", "Источник обновлений (репозиторий GitHub)"));
+                            let w = ui.available_width();
+                            ui.add_sized(
+                                vec2(w, 28.0),
+                                egui::TextEdit::singleline(&mut self.cfg.launcher_repo)
+                                    .hint_text(LAUNCHER_REPO_DEFAULT)
+                                    .vertical_align(Align::Center),
+                            );
+                            ui.checkbox(&mut self.cfg.check_updates, tr("Check for updates at every start", "Chercher une mise à jour à chaque démarrage", "Проверять обновления при каждом запуске"));
+                            ui.horizontal_wrapped(|ui| {
+                                let can = self.ver_rx.is_none();
+                                if ui.add_enabled(can, egui::Button::new(tr("Check for updates", "Rechercher des mises à jour", "Проверить обновления"))).clicked() {
                                     want_ver = true;
                                 }
-                                let msg = if LAUNCHER_REPO.is_empty() {
-                                    "No update source configured".to_string()
-                                } else {
-                                    self.ver_msg.clone()
-                                };
-                                ui.label(RichText::new(msg).color(p.muted));
+                                ui.label(RichText::new(self.ver_msg.clone()).color(p.muted));
                             });
                         });
                     });
@@ -4572,9 +6225,25 @@ impl eframe::App for App {
         if self.news_rx.is_none() && self.news_fetched_at.elapsed() > NEWS_REFRESH {
             self.start_news_fetch(ctx);
         }
+        if let Some(found) = self.pwsh_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.pwsh_found = Some(found);
+            self.pwsh_rx = None;
+        }
+        if let Some(v) = self.cache_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.cache_stats = Some(v);
+            self.cache_rx = None;
+        }
         if self.exe_checked.elapsed() > Duration::from_secs(1) {
             self.exe_state = self.compute_exe_state();
+            let (v, prepared) = self.victory_state();
+            self.victory_ver = v;
+            self.victory_prepared = prepared;
             self.exe_checked = Instant::now();
+        }
+        // Every setting is written to launcher_config.json shortly after it changes.
+        if self.save_check.elapsed() > Duration::from_millis(400) {
+            self.save_check = Instant::now();
+            self.autosave();
         }
 
         self.poll_repo(ctx);
@@ -4636,6 +6305,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.autosave();
         save_config(&self.cfg);
     }
 }
@@ -4658,4 +6328,70 @@ fn main() -> eframe::Result<()> {
         opts,
         Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone())))),
     )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_order() {
+        assert!(is_newer("v1.2.0", "1.1.1"));
+        assert!(is_newer("1.10.0", "1.9.9"));
+        assert!(!is_newer("1.1.1", "1.1.1"));
+        assert!(!is_newer("v1.1.1", "1.1.1"));
+        assert!(!is_newer("1.2.0-beta.1", "1.2.0"));
+        assert!(is_newer("1.2.0", "1.2.0-beta.1"));
+        assert!(is_newer("1.2.1-beta.1", "1.2.0"));
+    }
+
+    #[test]
+    fn ini_merge_keeps_comments_and_drops_aliases() {
+        let text = "; my keys\r\nsensitivity = 1.0\r\nx = SPACE\r\nsprint = SHIFT ; run\r\n";
+        let jump_aliases: &[&str] = &["x", "melee"];
+        let sprint_aliases: &[&str] = &["a"];
+        let none: &[&str] = &[];
+        let ups = [
+            ("jump", jump_aliases, "ENTER".to_string()),
+            ("sprint", sprint_aliases, "CTRL".to_string()),
+            ("map", none, "M".to_string()),
+        ];
+        let out = ini_merge(text, &ups);
+        assert!(out.contains("; my keys"));
+        assert!(out.contains("sensitivity = 1.0"));
+        assert!(out.contains("sprint = CTRL"));
+        assert!(!out.contains("x = SPACE"));
+        assert!(out.contains("map = M"));
+        let map = ini_parse(&out);
+        assert_eq!(map.get("jump").map(String::as_str), Some("ENTER"));
+        assert!(out.contains("\r\n"));
+    }
+
+    #[test]
+    fn ini_merge_empty_value_removes_the_line() {
+        let none: &[&str] = &[];
+        let ups = [("keyboard_driving", none, String::new())];
+        let out = ini_merge("keyboard_driving = 1\nsensitivity = 2\n", &ups);
+        assert!(!out.contains("keyboard_driving"));
+        assert!(out.contains("sensitivity = 2"));
+    }
+
+    #[test]
+    fn key_names() {
+        assert_eq!(key_name_for_ini(egui::Key::A).as_deref(), Some("A"));
+        assert_eq!(key_name_for_ini(egui::Key::ArrowUp).as_deref(), Some("Up"));
+        assert_eq!(key_name_for_ini(egui::Key::Escape).as_deref(), Some("Esc"));
+        assert_eq!(key_name_for_ini(egui::Key::Num5).as_deref(), Some("5"));
+        assert_eq!(key_name_for_ini(egui::Key::F5).as_deref(), Some("F5"));
+        assert_eq!(key_name_for_ini(egui::Key::Space).as_deref(), Some("Space"));
+    }
+
+    #[test]
+    fn default_ports_layout() {
+        let ports = default_ports();
+        let unstable: Vec<&str> = ports.iter().filter(|p| !p.stable).map(|p| p.name.as_str()).collect();
+        assert_eq!(unstable, vec!["Iresus"]);
+        let v = ports.iter().find(|p| p.victory).expect("victory port");
+        assert!(v.rt && v.stable && v.vendors.len() == 1);
+        assert_eq!(default_repos().len(), ports.len());
+    }
 }
